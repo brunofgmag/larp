@@ -174,6 +174,7 @@ fn look() -> (Option<Figures>, u64) {
     let (figures, heaps) = (l.figures, l.heaps);
     drop(l);
     crate::texheap::keep_spares(spare_blocks(figures));
+    crate::texheap::release_aged_spares();
     (figures, heaps)
 }
 
