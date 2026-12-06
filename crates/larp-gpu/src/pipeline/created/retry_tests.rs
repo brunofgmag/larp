@@ -157,7 +157,7 @@ fn quad_append_keeps_keys_separate_across_restarts() {
             .unwrap()
             .unwrap();
 
-        assert_eq!(read_quads(dir), HashSet::from([A.into(), B.into()]));
+        assert_eq!(read_key_file(dir, QUADS_FILE), HashSet::from([A.into(), B.into()]));
         let separator = if ending.is_empty() { "\n" } else { ending };
         assert_eq!(
             fs::read_to_string(path).unwrap(),
@@ -191,7 +191,7 @@ fn quad_retry_after_a_partial_line_keeps_the_next_batch_readable() {
     save_to(dir, &mut disk, &noted, append_shaders)
         .unwrap()
         .unwrap();
-    assert!(read_quads(dir).contains(key));
+    assert!(read_key_file(dir, QUADS_FILE).contains(key));
 }
 
 #[test]

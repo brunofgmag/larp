@@ -8311,7 +8311,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                WaitForSingleObject(event, INFINITE);
+                wait_or_fail(event, "a level read back");
                 Ok(())
             })()
         };
@@ -8467,7 +8467,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                WaitForSingleObject(event, INFINITE);
+                wait_or_fail(event, "card copies fetched");
                 drop(waiting);
                 Ok(after)
             })()
@@ -9991,13 +9991,15 @@ impl Host {
                                     tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
                                 }
                             }
-                            wait_long(self.event, "a host submission");
+                            wait_or_fail(self.event, "a host submission");
                             tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
                         }
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            WaitForSingleObject(self.event, INFINITE);
+                            // A removed device ends the wait and falls through
+                            // to the check below, which says what was running.
+                            wait_unless_removed(self.event);
                         }
                         stood(started);
                         working(true);
@@ -12518,24 +12520,40 @@ fn unfinished_flights() {
     say_flights(&flights, "unfinished", 1, false);
 }
 
-/// Diagnostics: the rest of a wait for the card that already took long, in
-/// 1 s slices; a removed host device ends the run here. With vkd3d-proton's
-/// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
-/// removed device's fences stay where they were (its `command.c`,
-/// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
-#[cfg(feature = "diagnostics")]
-fn wait_long(event: HANDLE, what: &str) {
+/// Waits for `event` in `slice_ms` slices; true once it is set, false when
+/// `removed` says the device is gone. `removed` is asked only after a slice
+/// ran out, so a wait that ends in its first slice costs one wait, as a
+/// plain one did.
+fn wait_unless(event: HANDLE, slice_ms: u32, removed: impl Fn() -> bool) -> bool {
     loop {
         // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
+        if unsafe { WaitForSingleObject(event, slice_ms) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+            return true;
         }
+        if removed() {
+            return false;
+        }
+    }
+}
+
+/// Waits for `event`, which the card sets at a fence value, for as long as
+/// the host device lives; false when the device was removed first. With
+/// vkd3d-proton's fault report or breadcrumbs on (`VKD3D_CONFIG=fault`,
+/// `breadcrumbs`) a removed device's fences stay where they were (its
+/// `command.c`, `d3d12_device_removed_unblocks_fences`), so a plain wait
+/// would never end and nothing would say the card was lost.
+fn wait_unless_removed(event: HANDLE) -> bool {
+    wait_unless(event, 1000, || {
         // SAFETY: a plain query.
-        if let Some(host) = host()
-            && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
-        {
-            fail(format_args!("host GPU device removed while {what} waited for the card"));
-        }
+        host().is_some_and(|host| unsafe { host.device.GetDeviceRemovedReason() }.is_err())
+    })
+}
+
+/// A wait for the card named `what` that ends the run if the host device
+/// is removed first ([`wait_unless_removed`]).
+fn wait_or_fail(event: HANDLE, what: &str) {
+    if !wait_unless_removed(event) {
+        fail(format_args!("host GPU device removed while {what} waited for the card"));
     }
 }
 
@@ -12543,8 +12561,8 @@ fn wait_long(event: HANDLE, what: &str) {
 /// debugging aids, a wait of more than 10 s is said (once per wait, and
 /// again when it ends): a title that stops making frames with no other
 /// line then shows whether the card is what it waits for (a shader that
-/// does not end, a fence nothing signals) or not; a removed device found
-/// after that ends the run ([`wait_long`]).
+/// does not end, a fence nothing signals) or not. A removed device ends the run
+/// ([`wait_or_fail`]), with the debugging aids on or off.
 fn wait_card(event: HANDLE, what: &'static str) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     #[cfg(feature = "diagnostics")]
@@ -12556,14 +12574,70 @@ fn wait_card(event: HANDLE, what: &'static str) {
         }
         tracing::warn!(what, "card wait: not ended after 10 s");
         unfinished_flights();
-        wait_long(event, what);
+        wait_or_fail(event, what);
         tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
-        // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+        wait_or_fail(event, what);
+    }
+}
+
+#[cfg(test)]
+mod wait_unless_tests {
+    use super::wait_unless;
+    use std::cell::Cell;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+
+    fn event() -> HANDLE {
+        // SAFETY: an unnamed event of the test's own.
+        unsafe { CreateEventW(None, false, false, None) }.expect("an event")
+    }
+
+    #[test]
+    fn a_set_event_ends_the_wait_without_asking_for_removal() {
+        let event = event();
+        // SAFETY: the event is ours.
+        unsafe { SetEvent(event) }.expect("set");
+        let asked = Cell::new(0);
+        let set = wait_unless(event, 10, || {
+            asked.set(asked.get() + 1);
+            false
+        });
+        assert!(set);
+        assert_eq!(asked.get(), 0);
+        // SAFETY: the event is ours and no wait uses it now.
+        unsafe { CloseHandle(event) }.expect("close");
+    }
+
+    #[test]
+    fn an_event_set_later_ends_the_wait_while_the_device_lives() {
+        let event = event();
+        let raw = event.0 as usize;
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            // SAFETY: the event outlives this thread, which is joined first.
+            unsafe { SetEvent(HANDLE(raw as *mut _)) }.expect("set");
+        });
+        assert!(wait_unless(event, 10, || false));
+        setter.join().expect("the setter ran");
+        // SAFETY: the event is ours and no wait uses it now.
+        unsafe { CloseHandle(event) }.expect("close");
+    }
+
+    #[test]
+    fn a_removed_device_ends_a_wait_nothing_signals() {
+        let event = event();
+        let asked = Cell::new(0);
+        let set = wait_unless(event, 10, || {
+            asked.set(asked.get() + 1);
+            asked.get() > 2
+        });
+        assert!(!set);
+        assert_eq!(asked.get(), 3);
+        // SAFETY: the event is ours and no wait uses it now.
+        unsafe { CloseHandle(event) }.expect("close");
     }
 }
 
