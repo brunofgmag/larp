@@ -21,6 +21,21 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
+    if execute && larp_hle::on_wine() {
+        if let Some((log_path, rotated)) =
+            larp_core::logging::log_to_file(&cfg.data_dir.join("larp.log"))
+        {
+            println!("log            {}", log_path.display());
+            tracing::info!(path = %log_path.display(), "log: mirroring runtime output to file");
+            if !rotated {
+                tracing::warn!(
+                    path = %log_path.display(),
+                    "log: failed to rotate previous log to .old; appending without truncating"
+                );
+            }
+        }
+        larp_hle::set_stall_log_dir(cfg.data_dir.clone());
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();

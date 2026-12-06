@@ -302,6 +302,15 @@ pub(crate) fn start() {
     });
 }
 
+/// Fallback folder for `stalls.log` when `LARP_DATA_DIR` is unset.
+static LOG_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Sets the folder where `stalls.log` is written on a stall when
+/// `LARP_DATA_DIR` is not explicitly set in the environment.
+pub fn set_log_dir(dir: std::path::PathBuf) {
+    let _ = LOG_DIR.set(dir);
+}
+
 /// What prints every thread's stack (`larp_loader::dump_stacks`,
 /// [`stacks_with`]).
 static STACKS: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
@@ -398,13 +407,18 @@ pub(crate) fn say(why: &str) {
         taker(1),
         locks.2
     );
-    // Into a file of its own first (`stalls.log` in `LARP_DATA_DIR`):
-    // if what stopped the title is the log itself (a writer that no
-    // longer reads the output), the lines below never come out.
-    if let Some(dir) = std::env::var_os("LARP_DATA_DIR") {
+    // Into a file of its own first (`stalls.log` in `LARP_DATA_DIR`, or the
+    // data directory from `set_log_dir`): if what stopped the title is the
+    // log itself (a writer that no longer reads the output), the lines below
+    // never come out.
+    let dir = std::env::var_os("LARP_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| LOG_DIR.get().cloned());
+    if let Some(dir) = dir {
         use std::io::Write;
         if let Ok(mut file) =
-            std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("stalls.log"))
+            std::fs::OpenOptions::new().create(true).append(true).open(dir.join("stalls.log"))
         {
             let _ = writeln!(file, "{head}");
             for line in lines.iter().chain(&queues) {
