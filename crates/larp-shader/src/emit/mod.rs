@@ -253,6 +253,8 @@ pub fn join_edges() -> bool {
 ///   over the blocks above it.
 ///   128 eliminates or narrows provably redundant `v_mul_legacy_f32`
 ///   zero-guards.
+///   256 merges contiguous provably non-wrapping scalar `rawBufferLoad.f32`
+///   calls into wide loads.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
