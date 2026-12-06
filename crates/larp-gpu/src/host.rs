@@ -3276,7 +3276,7 @@ pub(crate) fn card_compare_root_signature(
     root_signature_from_params(
         device,
         &[
-            root_param_constants(0, 6),
+            root_param_constants(0, 7),
             root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
             root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
             root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
@@ -3337,6 +3337,7 @@ cbuffer Span : register(b0) {
     uint pieces;
     uint out_at;
     uint compare;
+    uint groups;
 };
 StructuredBuffer<uint> now : register(t0);
 RWStructuredBuffer<uint> hashes : register(u0);
@@ -3344,49 +3345,54 @@ RWStructuredBuffer<uint> differs : register(u1);
 groupshared uint4 part[64];
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
-    uint piece = first + group.x;
-    uint lo = piece * 65536u;
-    lo = lo > skew ? lo - skew : 0u;
-    uint hi = min((piece + 1u) * 65536u - skew, size);
-    lo = lo & ~15u;
-    hi = (hi + 15u) & ~15u;
-    uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) ^ ((t + 1u) * 0x9E3779B1u);
     [loop]
-    for (uint at = lo + t * 16u; at < hi; at += 1024u) {
-        uint w = at / 4u;
-        uint4 v = uint4(now[w], now[w + 1u], now[w + 2u], now[w + 3u]);
-        h = (h ^ v) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-    }
-    // Two rounds in which every word goes into every other.
-    h = (h ^ (h >> 16)) * 0x85EBCA6Bu;
-    h += h.yzwx;
-    h = (h ^ (h >> 13)) * 0xC2B2AE35u;
-    h += h.zwxy;
-    h ^= h >> 16;
-    part[t] = h;
-    GroupMemoryBarrierWithGroupSync();
-    if (t != 0u || group.x >= pieces) return;
-    uint4 all = uint4(0u, 0u, 0u, 0u);
-    [loop]
-    for (uint i = 0u; i < 64u; i++) {
-        all += part[i];
-    }
-    uint hw = piece * 4u;
-    if (compare != 0u) {
-        uint4 old = uint4(hashes[hw], hashes[hw + 1u], hashes[hw + 2u], hashes[hw + 3u]);
-        differs[(out_at / 4u) + group.x] = any(all != old) ? 1u : 0u;
-        if (compare == 2u) {
-            hashes[hw] = all.x;
-            hashes[hw + 1u] = all.y;
-            hashes[hw + 2u] = all.z;
-            hashes[hw + 3u] = all.w;
+    for (uint g = group.x; g < pieces; g += groups) {
+        uint piece = first + g;
+        uint lo = piece * 65536u;
+        lo = lo > skew ? lo - skew : 0u;
+        uint hi = min((piece + 1u) * 65536u - skew, size);
+        lo = lo & ~15u;
+        hi = (hi + 15u) & ~15u;
+        uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) ^ ((t + 1u) * 0x9E3779B1u);
+        [loop]
+        for (uint at = lo + t * 16u; at < hi; at += 1024u) {
+            uint w = at / 4u;
+            uint4 v = uint4(now[w], now[w + 1u], now[w + 2u], now[w + 3u]);
+            h = (h ^ v) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            h = h.yzwx ^ (h >> 15);
         }
-    } else {
-        hashes[hw] = all.x;
-        hashes[hw + 1u] = all.y;
-        hashes[hw + 2u] = all.z;
-        hashes[hw + 3u] = all.w;
+        // Two rounds in which every word goes into every other.
+        h = (h ^ (h >> 16)) * 0x85EBCA6Bu;
+        h += h.yzwx;
+        h = (h ^ (h >> 13)) * 0xC2B2AE35u;
+        h += h.zwxy;
+        h ^= h >> 16;
+        part[t] = h;
+        GroupMemoryBarrierWithGroupSync();
+        if (t == 0u) {
+            uint4 all = uint4(0u, 0u, 0u, 0u);
+            [loop]
+            for (uint i = 0u; i < 64u; i++) {
+                all += part[i];
+            }
+            uint hw = piece * 4u;
+            if (compare != 0u) {
+                uint4 old = uint4(hashes[hw], hashes[hw + 1u], hashes[hw + 2u], hashes[hw + 3u]);
+                differs[(out_at / 4u) + g] = any(all != old) ? 1u : 0u;
+                if (compare == 2u) {
+                    hashes[hw] = all.x;
+                    hashes[hw + 1u] = all.y;
+                    hashes[hw + 2u] = all.z;
+                    hashes[hw + 3u] = all.w;
+                }
+            } else {
+                hashes[hw] = all.x;
+                hashes[hw + 1u] = all.y;
+                hashes[hw + 2u] = all.z;
+                hashes[hw + 3u] = all.w;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
 }
 "#;
@@ -7995,9 +8001,13 @@ impl Host {
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
-                            let constants = [run.first, run.skew, size as u32, run.pieces, 0, 0];
-                            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                            list.Dispatch(run.pieces, 1, 1);
+                            if run.pieces == 0 {
+                                continue;
+                            }
+                            let groups = run.pieces.clamp(1, 65535);
+                            let constants = [run.first, run.skew, size as u32, run.pieces, 0, 0, groups];
+                            list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+                            list.Dispatch(groups, 1, 1);
                         }
                     }
                     crate::cardzones::layer_close(list);
@@ -8128,11 +8138,15 @@ impl Host {
                             continue;
                         };
                         let store = flown;
-                        let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if store { 2 } else { 1 }];
-                        list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                        if r.span.pieces == 0 {
+                            continue;
+                        }
+                        let groups = r.span.pieces.clamp(1, 65535);
+                        let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if store { 2 } else { 1 }, groups];
+                        list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.Dispatch(r.span.pieces, 1, 1);
+                        list.Dispatch(groups, 1, 1);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     // The fetch inside the flight (`inflight_fetch`): behind
