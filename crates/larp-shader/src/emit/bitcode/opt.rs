@@ -192,7 +192,7 @@ fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
 
 /// What a call does besides returning its result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Effect {
+pub(crate) enum Effect {
     /// Nothing, and the result depends on the arguments alone for the whole
     /// run of the shader (arithmetic, handles, inputs, constant buffers,
     /// resource sizes).
@@ -249,7 +249,7 @@ impl Module {
     }
 
     /// Per function: what a call of it does.
-    pub(super) fn effects(&self) -> Vec<Effect> {
+    pub(crate) fn effects(&self) -> Vec<Effect> {
         self.funcs.iter().map(effect).collect()
     }
 
@@ -402,7 +402,7 @@ impl Module {
     }
 
     /// An integer constant's width and value (the bits of that width).
-    fn int_k(&self, v: V) -> Option<(u32, u64)> {
+    pub(crate) fn int_k(&self, v: V) -> Option<(u32, u64)> {
         let V::Const(i) = v else { return None };
         let (ty, Const::Int(x)) = &self.consts[i as usize] else {
             return None;
@@ -619,7 +619,7 @@ impl Module {
     }
 
     /// What kind of instruction `i` is for merging.
-    fn class(&self, effects: &[Effect], i: u32) -> Effect {
+    pub(crate) fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
             | Op::Cast(..)
@@ -643,7 +643,17 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, args) => {
+                let effect = effects[*f as usize];
+                if effect == Effect::Pure
+                    && self.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy")
+                    && args.get(2).is_none_or(|&row| self.int_k(row).is_none())
+                {
+                    Effect::Reads
+                } else {
+                    effect
+                }
+            }
         }
     }
 
@@ -1191,5 +1201,51 @@ impl Module {
                 *f = new[*f as usize];
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl Module {
+    pub(crate) fn inst_effect(&self, effects: &[Effect], v: V) -> Effect {
+        let V::Inst(i) = v else {
+            panic!("expected instruction value, got {v:?}");
+        };
+        self.class(effects, i)
+    }
+
+    pub(crate) fn call_info(&self, v: V) -> Option<(&str, Vec<V>)> {
+        let V::Inst(i) = v else { return None };
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        Some((&self.funcs[*f as usize].name, args.clone()))
+    }
+
+    pub(crate) fn int_k_val(&self, v: V) -> Option<u64> {
+        self.int_k(v).map(|k| k.1)
+    }
+
+    pub(crate) fn block_call_names(&self, block: usize) -> Vec<String> {
+        self.blocks[block]
+            .body
+            .iter()
+            .filter_map(|&i| match &self.insts[i as usize].op {
+                Op::Call(f, _) => Some(self.funcs[*f as usize].name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn cbuffer_load_rows(&self, block: usize) -> Vec<Option<u64>> {
+        self.blocks[block]
+            .body
+            .iter()
+            .filter_map(|&i| match &self.insts[i as usize].op {
+                Op::Call(f, args) if self.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy") => {
+                    Some(args.get(2).and_then(|&r| self.int_k(r).map(|k| k.1)))
+                }
+                _ => None,
+            })
+            .collect()
     }
 }

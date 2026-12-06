@@ -190,7 +190,9 @@ pub fn run(
                 }
             }
         }
-        larp_hle::modules::gameinput::install_dualsense_triggers();
+        let image_size = image.info().size_of_image as usize;
+        larp_hle::modules::gameinput::install_dualsense_triggers(image_size);
+        larp_hle::modules::gameinput::install_dualsense_haptics(image_size);
     }
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor

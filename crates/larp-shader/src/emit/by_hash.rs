@@ -197,9 +197,11 @@ pub(super) enum Rule {
     /// A console wave64 compute program on a host of 32-lane waves: before any other form
     /// for such a host, the program as the console runs it with every thread carrying two
     /// console lanes (`lane_pairs` in the parent module). A host wave then is a whole console
-    /// wave and gives the wave-wide values itself: no group barrier, no group memory but the
-    /// dword the host waves count themselves with. The entry's comment names the wave-wide
-    /// values and why each half-wave's own would be wrong.
+    /// wave and gives the wave-wide values itself: no group barrier waits, and no group memory
+    /// but the dword the host waves count themselves with, except in a group of one console
+    /// wave, whose own group memory each lane of the pair addresses for itself and whose
+    /// barriers stay as fences. The entry's comment names the wave-wide values and why each
+    /// half-wave's own would be wrong.
     LanePairs,
     /// A console wave64 compute program whose thread group is one console wave, on a host of
     /// 32-lane waves: before any approximate form, the program as the console runs it. The
@@ -410,6 +412,28 @@ pub(super) fn current_lowering() -> Lowering {
 /// another form with it and stays as it was.
 pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
 
+/// Programs of [`STRIPPED_GONE`] whose stripped forms also leave out the cautious half of the
+/// stall guard (`ir::loops_open`): the tiled shadow programs, which keep skips to it and fall
+/// to the approximate local-waves form with them (5 each in the first three). Their marks already end every loop
+/// of a region for a wave with no lane left. Keyed by hash so that the water program the guard
+/// was written for (CS_TransmissionVolumetrics_Tiled, dark 8 x 8 slabs without it) keeps it.
+pub(super) const LOOPS_OPEN: &[u64] = &[
+    0xd7db57731ada919b, // CS_ShadowRenderTiledCascadesAlphaPPPC
+    0xb4b0427232707598, // CS_ShadowRenderTiledMiscHairPPPC
+    0xabd7a22106898c66, // CS_ShadowRenderTiledMiscHairAlphaPPPC
+    0xf133e35efed2a48a, // CS_ShadowRenderTiledCascadesAlphaCBPPPC
+    0x20b78ee12ecdb57d, // CS_ShadowRenderTiledCascadesCBPPPC
+    0xce79e9eba7ae0348, // CS_ShadowRenderTiledCascadesPPPC
+    0xfa0bd10a35bfef3c, // CS_ShadowRenderTiledMiscAlphaPPPC
+    0x922e1d0ee1e19a85, // CS_ShadowRenderTiledCascadesAlphaCB
+    0xbe6ce5d849d51127, // CS_ShadowRenderTiledCascadesCB
+];
+
+/// Whether the program in `c` is one of [`LOOPS_OPEN`].
+pub(super) fn loops_open(c: &Container) -> bool {
+    LOOPS_OPEN.contains(&hash(c))
+}
+
 /// Whether the program in `c` is one of [`STRIPPED_GONE`].
 pub(super) fn stripped_gone(c: &Container) -> bool {
     stripped_gone_of(hash(c))
@@ -570,5 +594,25 @@ impl Feed {
         for item in items {
             each(self, item);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_waters_tiled_light_is_folded_first() {
+        assert_eq!(rule_of(0x5dc3_b259_8662_2949), Some(Rule::LanePairs), "CS_TV_Tiled");
+        assert_eq!(rule_of(0x6f22_5b64_1c5b_0708), Some(Rule::LanePairs), "CS_TV_Tiled_LocalLights");
+        assert!(idle_lds_reads_of(0x5dc3_b259_8662_2949));
+        assert!(idle_lds_reads_of(0x6f22_5b64_1c5b_0708));
+    }
+
+    #[test]
+    fn the_other_water_programs_keep_their_forms() {
+        // CS_TransmissionVolumetrics (the whole half-size image, no tiles)
+        assert_eq!(rule_of(0x6871_d6e4_b3ac_9a10), None);
+        assert_eq!(rule_of(0x1aa2_47ed_3653_b616), Some(Rule::LocalWaves), "TV_GenerateTiles");
     }
 }

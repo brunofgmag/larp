@@ -629,6 +629,28 @@ pub struct Structured {
 }
 
 impl Structured {
+    #[cfg(test)]
+    pub(crate) fn test_with_exits(exits: Vec<LaneExit>) -> Self {
+        let n = exits.len();
+        Structured {
+            bools: Bools::new(),
+            exits,
+            guards: vec![Vec::new(); n],
+            reach: vec![Bool::TRUE; n],
+            masks: HashMap::new(),
+            paired_masks: Map::default(),
+            highs: HashMap::new(),
+            active: HashSet::new(),
+            phi_masks: HashMap::new(),
+            wide: HashSet::new(),
+            wave_any: vec![None; n],
+            scc_some: HashMap::new(),
+            left: HashMap::new(),
+            revived: HashSet::new(),
+            leaks: HashSet::new(),
+        }
+    }
+
     pub(crate) fn mask_bits(&self, low: Value, high: Option<Value>) -> Option<Bool> {
         match high {
             Some(high) => self.paired_masks.get(&(low, high)),

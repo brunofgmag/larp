@@ -517,15 +517,17 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
-    ir::with_gone(by_hash::stripped_gone(c), || {
-        match emit_forms(c, native, p, st, io, res) {
+    let gone = by_hash::stripped_gone(c);
+    let loops_open = by_hash::loops_open(c);
+    ir::with_gone(gone, || {
+        ir::with_loops_open(loops_open, || match emit_forms(c, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
             // images ([`lower::with_measured_descriptors`]).
             Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
                 lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
             }
             r => r,
-        }
+        })
     })
 }
 
@@ -878,9 +880,9 @@ fn corner_index_mask() -> u32 {
     }
 }
 
-/// A console wave64 compute program for a host of 32-lane waves, exact and without a group
-/// barrier in its body: the program as the console runs it, each host thread running two
-/// console lanes.
+/// A console wave64 compute program for a host of 32-lane waves, exact and with no group
+/// barrier that waits in its body: the program as the console runs it, each host thread
+/// running two console lanes.
 ///
 /// Every branch on a lane mask is taken by the whole wave ([`structure::structure_wide`]
 /// with all of them), so the lanes of a wave stay together from the first instruction to the
@@ -892,7 +894,9 @@ fn corner_index_mask() -> u32 {
 ///
 /// For a thread group of whole console waves that uses no group memory (the console waves of
 /// a group then share nothing; each is a host wave of the group's `threads / 2` host
-/// threads).
+/// threads), or a group of one console wave that does: it is the one host wave, so each
+/// lane of a pair reads and writes its own addresses of the group memory in the console's
+/// order, and a group barrier is left as the fence of memory it was.
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =

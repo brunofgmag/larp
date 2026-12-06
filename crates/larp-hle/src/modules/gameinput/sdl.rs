@@ -58,8 +58,9 @@ const TRIGGER_DOWN: i16 = 16384;
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
-/// our bit for it. Not given to the title: guide, touchpad, paddles, misc.
-const BUTTONS: [(c_int, u32); 14] = [
+/// our bit for it. Touchpad click also maps to `VIEW` for PlayStation pads;
+/// guide, paddles and misc stay unmapped.
+const BUTTONS: [(c_int, u32); 15] = [
     (0, A), // south
     (1, B), // east
     (2, X), // west
@@ -74,6 +75,7 @@ const BUTTONS: [(c_int, u32); 14] = [
     (12, DOWN),
     (13, LEFT),
     (14, RIGHT),
+    (20, VIEW), // touchpad click
 ];
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
@@ -132,6 +134,7 @@ api! {
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    get_gamepad_vendor: c"SDL_GetGamepadVendor" => unsafe extern "C" fn(Gamepad) -> u16,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
@@ -318,6 +321,7 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    is_sony: bool,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
@@ -471,12 +475,18 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
-            tracing::info!(slot, "host pads: connected: {name}");
+            // SAFETY: an open gamepad; returns USB vendor id or 0.
+            let is_sony = unsafe { (self.api.get_gamepad_vendor)(gamepad) } == 0x054C;
+            if is_sony && super::playstation::enabled() {
+                super::playstation::ensure_running();
+            }
+            tracing::info!(slot, is_sony, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
+                is_sony,
                 raw,
                 rumble: None,
             });
@@ -533,6 +543,14 @@ impl Thread<'_> {
                 continue;
             };
             let stop = speeds == (0, 0);
+            if pad.is_sony && super::playstation::enabled() {
+                // Route Sony pad rumble through our HID output thread so SDL's
+                // rumble reports never overwrite DualSense adaptive triggers.
+                if super::playstation::rumble_all(low, high) {
+                    pad.rumble = (!stop).then(|| (speeds, Instant::now()));
+                    continue;
+                }
+            }
             // SAFETY: an open gamepad.
             let sent = unsafe {
                 (self.api.rumble_gamepad)(

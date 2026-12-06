@@ -24,12 +24,17 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+#[cfg(windows)]
+mod haptics;
 pub mod mouse;
 mod taps;
 mod playstation;
+mod ps5_rumble;
+mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
+mod vehicle_notch;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
@@ -67,9 +72,15 @@ pub fn xinput_pad_present() -> bool {
     false
 }
 
-/// Installs the DualSense adaptive-trigger hook when `LARP_DS_TRIGGERS=1` is set.
-pub fn install_dualsense_triggers() {
-    playstation::install_hook();
+/// Installs the DualSense adaptive-trigger, R2 vehicle notch, and PS5 rumble curve hooks.
+pub fn install_dualsense_triggers(image_size: usize) {
+    playstation::install_hook(image_size);
+}
+
+/// Installs the DualSense `PadHaptics` mixer hook when `LARP_DS_HAPTICS` is active.
+pub fn install_dualsense_haptics(image_size: usize) {
+    #[cfg(windows)]
+    haptics::install(image_size);
 }
 
 /// The documented errors.

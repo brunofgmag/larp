@@ -403,12 +403,17 @@ impl Shader {
     /// then requires waves of 32 and declares half the console's threads, in one row (a
     /// width that is a multiple of the wave size, so the host fills its waves). A group of
     /// several console waves gets one dword of group memory, from which its host waves take
-    /// their console wave's number behind a group barrier of `mode` in the entry block.
+    /// their console wave's number behind a group barrier of `mode` in the entry block, and
+    /// can have no other group memory. A group of one console wave may have it: that group is
+    /// one host wave, which holds all of the wave's lanes.
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
+        let no_memory = self.lds_dwords == 0 && self.lds.is_none();
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
+            (Some(g), Some(64), None) if g % 64 == 0 && (no_memory || g == 64) => g,
+            _ => {
+                return Err("lane pairs: not a compute program of whole 64-lane waves, with group memory only in one wave");
+            }
         };
         let counter = if group > 64 {
             self.lds_dwords = 1;
@@ -458,18 +463,25 @@ impl Shader {
         // is bounded as before.
         let bounded: Vec<V>;
         let args = match opcode {
-            // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
-            // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
-            // the first coordinate.
-            139 | 140 | 68 | 69 | 79 | 78 => {
+            // cbufferLoadLegacy: row (4096 vectors max). rawBufferLoad, rawBufferStore:
+            // bytes. bufferLoad, bufferStore: elements of at most 16 bytes.
+            // atomicCompareExchange, atomicBinOp: the first coordinate.
+            59 | 139 | 140 | 68 | 69 | 79 | 78 => {
                 let at = if opcode == 78 { 2 } else { 1 };
-                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
+                let most = match opcode {
+                    59 => 0x0FFF,
+                    68 | 69 => 0x07ff_ffff,
+                    _ => 0x7fff_ffc0,
+                };
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
-                    let last = self.m.i32(most);
-                    let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
                     let mut all = args.to_vec();
-                    all[at] = v;
+                    all[at] = if let Some((_, k)) = self.m.int_k(args[at]) {
+                        self.m.i32(k.min(u64::from(most)) as u32)
+                    } else {
+                        let last = self.m.i32(most);
+                        self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last])
+                    };
                     bounded = all;
                     &bounded[..]
                 } else {
@@ -1215,5 +1227,98 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::bitcode::opt::{self, Effect};
+    use super::super::bitcode::{Attr, Term, V};
+    use super::*;
+
+    #[test]
+    fn cbuffer_load_legacy_clamps_rows_and_preserves_constant_pure_vs_dynamic_reads() {
+        let mut s = Shader::new(false);
+        let block = s.entry;
+        let cbv = s.root_cbv_handle(0);
+
+        let c_in = s.m.i32(7);
+        let r_in = s.op(block, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[cbv, c_in]);
+
+        let c_oob = s.m.i32(5000);
+        let r_oob = s.op(block, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[cbv, c_oob]);
+
+        let zero = s.m.i32(0);
+        let dyn_row = s.op(block, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+        let r_dyn = s.op(block, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[cbv, dyn_row]);
+
+        let effects = s.m.effects();
+        assert_eq!(s.m.inst_effect(&effects, r_in), Effect::Pure);
+        assert_eq!(s.m.inst_effect(&effects, r_oob), Effect::Pure);
+        assert_eq!(s.m.inst_effect(&effects, r_dyn), Effect::Reads);
+
+        // Constant rows are clamped directly to 0x0FFF without emitting a binary.i32 clamp.
+        let (_, in_args) = s.m.call_info(r_in).expect("r_in is a call");
+        assert_eq!(s.m.int_k_val(in_args[2]), Some(7));
+        let (_, oob_args) = s.m.call_info(r_oob).expect("r_oob is a call");
+        assert_eq!(s.m.int_k_val(oob_args[2]), Some(4095));
+
+        // Dynamic row must be clamped via dx.op.binary.i32 (opcode 40, bound 4095).
+        let (_, dyn_args) = s.m.call_info(r_dyn).expect("r_dyn is a call");
+        let (clamp_name, clamp_args) = s.m.call_info(dyn_args[2]).expect("dynamic row is clamped by call");
+        assert_eq!(clamp_name, "dx.op.binary.i32");
+        assert_eq!(s.m.int_k_val(clamp_args[0]), Some(40));
+        assert_eq!(clamp_args[1], dyn_row);
+        assert_eq!(s.m.int_k_val(clamp_args[2]), Some(4095));
+        assert_eq!(
+            s.m.block_call_names(block)
+                .into_iter()
+                .filter(|n| n == "dx.op.binary.i32")
+                .count(),
+            1
+        );
+
+        // Verify optimizer behavior: constant loads remain Pure and merge across a write,
+        // whereas dynamic loads are Reads and are NOT merged across the intervening write.
+        let mut opt_shader = Shader::new(false);
+        let b = opt_shader.entry;
+        let cbv = opt_shader.root_cbv_handle(0);
+        let uav = opt_shader.root_uav_handle(1);
+        let zero = opt_shader.m.i32(0);
+        let dyn_idx = opt_shader.op(b, "threadId.i32", Attr::ReadNone, opt_shader.t.i32, 93, &[zero]);
+
+        let emit_sink = |sh: &mut Shader, cbuf_ret: V| {
+            let x = sh.m.extract(b, cbuf_ret, 0);
+            let y = sh.m.extract(b, cbuf_ret, 1);
+            let z = sh.m.extract(b, cbuf_ret, 2);
+            let w = sh.m.extract(b, cbuf_ret, 3);
+            let at = sh.m.i32(0);
+            let undef = sh.m.undef(sh.t.i32);
+            let mask = sh.m.i8(15);
+            let align = sh.m.i32(4);
+            let void = sh.t.void;
+            sh.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, at, undef, x, y, z, w, mask, align]);
+        };
+
+        let seven = opt_shader.m.i32(7);
+        let c1 = opt_shader.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, opt_shader.t.cbuf_ret, 59, &[cbv, seven]);
+        emit_sink(&mut opt_shader, c1);
+        let c2 = opt_shader.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, opt_shader.t.cbuf_ret, 59, &[cbv, seven]);
+        emit_sink(&mut opt_shader, c2);
+
+        let d1 = opt_shader.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, opt_shader.t.cbuf_ret, 59, &[cbv, dyn_idx]);
+        emit_sink(&mut opt_shader, d1);
+        let d2 = opt_shader.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, opt_shader.t.cbuf_ret, 59, &[cbv, dyn_idx]);
+        emit_sink(&mut opt_shader, d2);
+        opt_shader.m.terminate(b, Term::Ret);
+
+        opt_shader.m.optimise(opt::MODULE);
+        let calls: Vec<_> = opt_shader
+            .m
+            .cbuffer_load_rows(b);
+        assert_eq!(calls.len(), 3, "constant pair merges to 1 while both dynamic loads survive across writes: {calls:?}");
+        assert_eq!(calls[0], Some(7));
+        assert_eq!(calls[1], None);
+        assert_eq!(calls[2], None);
     }
 }
