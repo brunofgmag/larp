@@ -192,7 +192,7 @@ fn a_loop_bounded_by_a_counter() -> Program {
 }
 
 #[test]
-fn a_skip_before_a_counted_loop_that_reads_a_lane_is_left_out_only_where_named() {
+fn a_skip_before_a_counted_loop_that_reads_a_lane_keeps_the_cautious_guard() {
     let p = a_loop_bounded_by_a_counter();
     assert_eq!(branches_named(&p, "s_cbranch_execz"), 1);
     let plain = without_skips(&p, true);
@@ -202,9 +202,6 @@ fn a_skip_before_a_counted_loop_that_reads_a_lane_is_left_out_only_where_named()
     );
     let only_marks = with_gone(true, || without_skips(&p, true));
     assert!(only_marks.is_none(), "marks alone do not open the guard");
-    let marked = with_gone(true, || with_loops_open(true, || without_skips(&p, true)))
-        .expect("left out, as a mark");
-    assert_eq!(left(&marked).len(), 1);
     let (open, _) = without_stall_guard(|| without_skips(&p, true));
     assert!(open.is_some(), "the guard is what kept it");
 }

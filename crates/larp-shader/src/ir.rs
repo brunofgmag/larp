@@ -1113,27 +1113,6 @@ pub(crate) fn note_still_wide() {
     STILL_WIDE.set(true);
 }
 
-/// Whether [`without_skips`] leaves out the cautious half of its stall guard for the program
-/// being translated, when it also keeps its left-out branches as marks ([`gone_on`]): for the
-/// programs `emit::by_hash::LOOPS_OPEN` names ([`with_loops_open`]). Others keep it, as the
-/// water program it was written for (CS_TransmissionVolumetrics_Tiled) needs.
-pub(crate) fn loops_open() -> bool {
-    LOOPS_OPEN.get()
-}
-
-thread_local! {
-    /// See [`loops_open`].
-    static LOOPS_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Runs `f` with [`loops_open`] for the program being translated on this thread.
-pub(crate) fn with_loops_open<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = LOOPS_OPEN.replace(on);
-    let r = f();
-    LOOPS_OPEN.set(before);
-    r
-}
-
 /// Runs `f` with [`gone_on`] for the program being translated on this thread.
 pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let before = GONE.replace(on);
@@ -1642,11 +1621,9 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         // A loop that provably never ends for a wave with no lane is always guarded. The
         // second test (a region that reads lanes and has any loop at all) is a cautious one
         // that also holds for loops bounded by scalar counters, which end on any wave; it is
-        // left out under `stall_guard_off`, and for the programs named to keep their left-out
-        // branches as marks and to have it left out ([`gone_on`], [`loops_open`]): a wave with
-        // no lane left leaves every loop of the region at its next test there, and a branch
-        // whose region it could still go round is put back ([`unfit`]).
-        let cautious = !stall_guard_off() && !(gone_on() && loops_open()) && reads_lanes;
+        // left out under `stall_guard_off`, and a branch whose region a wave with no lane left
+        // could still go round is put back ([`unfit`]).
+        let cautious = !stall_guard_off() && reads_lanes;
         decided_cycle(start.clone()) || cautious && any_cycle(start)
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
