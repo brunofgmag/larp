@@ -388,6 +388,29 @@ fn library_path(library: Library) -> Result<String, String> {
     }
 }
 
+/// The effect libraries AMD's loader asks for by name alone.
+const EFFECTS: [&str; 2] = ["amd_fidelityfx_upscaler_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"];
+
+/// Loads the effect libraries that sit beside the loader at `loader`, so the
+/// loader finds them already loaded. It asks for them by name alone, and a
+/// bare name is looked for beside `larp.exe`, not beside the loader: from any
+/// other folder the runtime offered no upscaler and no frame generation.
+fn load_effects_beside(loader: &str) {
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+    let Some(folder) = std::path::Path::new(loader).parent() else { return };
+    for name in EFFECTS {
+        let path = folder.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        let w = wide(&path.display().to_string());
+        // SAFETY: a terminated path; the module stays loaded for the run.
+        if unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) }.is_null() {
+            tracing::warn!("FidelityFX: {} could not be loaded", path.display());
+        }
+    }
+}
+
 fn load(library: Library) -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;
@@ -395,9 +418,12 @@ fn load(library: Library) -> Result<String, String> {
     if !std::path::Path::new(&path).is_file() {
         return Err(format!("no {path}"));
     }
+    if library == Library::Amd {
+        load_effects_beside(&path);
+    }
     let w = wide(&path);
-    // SAFETY: a terminated path. The altered search finds the effect
-    // libraries the loader loads from its own folder.
+    // SAFETY: a terminated path. The altered search finds the libraries the
+    // loader itself links to in its own folder.
     let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
     if module.is_null() {
         return Err(format!("{path} could not be loaded"));
