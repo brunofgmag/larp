@@ -88,6 +88,14 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_PERF_OVERLAY` | `mini` or `small` (small panel); `1`, `medium` or any other value (medium panel); `0`, `off` or blank (no panel) | off | Shows the performance panel (frame rate/time and the layer's counters) from the start; `F9` toggles it in game. Case and surrounding spaces are ignored. Set, it fixes the `F10` menu's start panel row. |
 | `LARP_STRETCH` | `0`, `1` | `0` (off) | `1` stretches the picture to the window instead of keeping its aspect with black letter/pillar-box bars on non-16:9 windows. |
 
+### Audio DSP (reverb and submix effects)
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `LARP_DSP_CONVOLUTION` | `auto`, `samples`, `dry`, `0` | `auto` | What the console DSP's convolution streams (reverb, tunnel echo, the speakers of TVs and phones) do. `auto` convolves responses in the console's frequency-domain format, tries any other as plain samples, and passes the sound through unchanged when it recognises neither. `samples` convolves every response as plain samples. `dry` passes every stream's sound through unconvolved. `0` (or `silent`) writes silence, which also silences everything that goes through the stream's submix. |
+| `LARP_DSP_IR_S` | `<seconds>` (above 0) | `6` | Longest impulse response kept per channel. Longer ones are cut and fade out over their last block. A 6 s stereo response costs about 0.6 ms per 21 ms block in a release build. |
+| `LARP_DSP_ASYNC` | `0`, `1` | `1` | `0` convolves on the title's mixer thread instead of on the DSP threads, which stand in for the console DSP running beside its CPU. |
+| `LARP_DSP_THREADS` | `<1..8>` (clamped) | `2` | Number of DSP threads. A stream always stays on one thread, so its blocks run in order. The threads run at high priority and join Windows' "Pro Audio" class when the host has it. |
+
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |
 |---|---|---|---|
