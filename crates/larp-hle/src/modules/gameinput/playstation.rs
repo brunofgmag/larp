@@ -366,11 +366,19 @@ pub(super) fn triggers() -> Triggers {
         TriggerSetting::Demo => return title_demo_effect(),
         _ => {}
     }
-    let built = lock_triggers(&HOOKED);
-    if built != Triggers::default() {
-        return built;
+    per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS))
+}
+
+/// Each trigger's effect: the title's own (from the hook) when it has one on
+/// that trigger, else the level `SetRumble` carries for it. The title keeps
+/// an effect until it changes or releases it, so an effect on one trigger
+/// must not hide the other trigger's level.
+fn per_trigger(built: Triggers, levels: Triggers) -> Triggers {
+    let pick = |own: Trigger, level: Trigger| if own[0] != 0 { own } else { level };
+    Triggers {
+        left: pick(built.left, levels.left),
+        right: pick(built.right, levels.right),
     }
-    lock_triggers(&LEVELS)
 }
 
 /// Resolves the hardware report triggers from the previous sent state and the
@@ -847,7 +855,7 @@ pub(super) fn rumble_report_with_lightbar(
         }
     };
     // DualSense: compatible vibration and haptics select, plus the triggers
-    // that carry an effect. DualShock 4: the motors only (not the light bar).
+    // that carry an effect. DualShock 4: motors, plus RGB light bar when set.
     r[common] = match pad {
         Sony::DualSense => 0x03,
         Sony::DualShock4 => 0x01,
@@ -858,25 +866,39 @@ pub(super) fn rumble_report_with_lightbar(
     };
     r[motors] = high;
     r[motors + 1] = low;
-    if pad == Sony::DualSense {
-        if triggers.right[0] != 0 {
-            r[common] |= 0x04;
-            r[common + 10..common + 21].copy_from_slice(&triggers.right);
+    match pad {
+        Sony::DualSense => {
+            if triggers.right[0] != 0 {
+                r[common] |= 0x04;
+                r[common + 10..common + 21].copy_from_slice(&triggers.right);
+            }
+            if triggers.left[0] != 0 {
+                r[common] |= 0x08;
+                r[common + 21..common + 32].copy_from_slice(&triggers.left);
+            }
+            if let Some([red, green, blue]) = lightbar
+                && r.len() > common + 46
+            {
+                // DS_OUTPUT_VALID_FLAG1_LIGHTBAR_CONTROL_ENABLE (0x04)
+                r[common + 1] |= 0x04;
+                r[common + 38] |= 0x02; // lightbar setup enable
+                r[common + 41] = 0x02; // enable LEDs immediately
+                r[common + 44] = red;
+                r[common + 45] = green;
+                r[common + 46] = blue;
+            }
         }
-        if triggers.left[0] != 0 {
-            r[common] |= 0x08;
-            r[common + 21..common + 32].copy_from_slice(&triggers.left);
-        }
-        if let Some([red, green, blue]) = lightbar
-            && r.len() > common + 46
-        {
-            // DS_OUTPUT_VALID_FLAG1_LIGHTBAR_CONTROL_ENABLE (0x04)
-            r[common + 1] |= 0x04;
-            r[common + 38] |= 0x02; // lightbar setup enable
-            r[common + 41] = 0x02; // enable LEDs immediately
-            r[common + 44] = red;
-            r[common + 45] = green;
-            r[common + 46] = blue;
+        Sony::DualShock4 => {
+            if let Some([red, green, blue]) = lightbar
+                && r.len() > common + 7
+            {
+                // DS4_OUTPUT_VALID_FLAG0_LED (0x02): RGB at common+5..=common+7
+                // (USB bytes 6..=8, Bluetooth bytes 8..=10).
+                r[common] |= 0x02;
+                r[common + 5] = red;
+                r[common + 6] = green;
+                r[common + 7] = blue;
+            }
         }
     }
     if bluetooth {
@@ -1765,6 +1787,23 @@ mod host {
 
 #[cfg(test)]
 mod tests {
+    /// An effect the title keeps on one trigger leaves the other trigger
+    /// to `SetRumble`'s level; a trigger with an effect of its own keeps it.
+    #[test]
+    fn an_effect_on_one_trigger_leaves_the_other_to_its_level() {
+        use super::{Triggers, per_trigger};
+        let mut weapon = [0u8; 11];
+        weapon[..4].copy_from_slice(&[0x25, 0x44, 0x00, 0x07]);
+        let mut level = [0u8; 11];
+        level[0] = 0x26;
+        level[9] = 40;
+        let built = Triggers { left: [0; 11], right: weapon };
+        let levels = Triggers { left: level, right: level };
+        assert_eq!(per_trigger(built, levels), Triggers { left: level, right: weapon });
+        assert_eq!(per_trigger(Triggers::default(), levels), levels, "no effect: the levels");
+        assert_eq!(per_trigger(built, Triggers::default()), built, "no level: the effects");
+    }
+
     #[test]
     fn a_playstation_pad_is_found_by_its_device_path() {
         use super::{Sony, in_path};
@@ -2130,6 +2169,53 @@ mod tests {
         );
         assert_eq!(bt[4] & 0x04, 0x04);
         assert_eq!(&bt[47..50], &[0xFF, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn dualshock4_lightbar_report_sets_rgb_over_usb_and_bluetooth_and_resets_on_exit() {
+        // USB report 0x05: flags at [1] (0x01 rumble | 0x02 LED = 0x03), RGB at [6..9].
+        let usb = rumble_report_with_lightbar(
+            Sony::DualShock4,
+            false,
+            32,
+            0x8000,
+            0x4000,
+            Triggers::default(),
+            Some(title_presets::LIGHTBAR_MAGENTA),
+        );
+        assert_eq!(usb[0], 0x05);
+        assert_eq!(usb[1], 0x03);
+        assert_eq!((usb[4], usb[5]), (0x40, 0x80));
+        assert_eq!(&usb[6..9], &title_presets::LIGHTBAR_MAGENTA);
+
+        // Bluetooth report 0x11: flags at [3] (0x03), RGB at [8..11], valid CRC-32 at [74..78].
+        let bt = rumble_report_with_lightbar(
+            Sony::DualShock4,
+            true,
+            547,
+            0x2000,
+            0x1000,
+            Triggers::default(),
+            Some(title_presets::LIGHTBAR_RED),
+        );
+        assert_eq!(bt[0], 0x11);
+        assert_eq!(bt[1], 0xC0);
+        assert_eq!(bt[3], 0x03);
+        assert_eq!((bt[6], bt[7]), (0x10, 0x20));
+        assert_eq!(&bt[8..11], &title_presets::LIGHTBAR_RED);
+        let crc = crc32(&[&[0xA2], &bt[..74]]);
+        assert_eq!(&bt[74..78], &crc.to_le_bytes());
+
+        // Exit release with reset_lightbar = true restores default PlayStation blue.
+        let reset_usb = release_report(Sony::DualShock4, false, 32, true);
+        assert_eq!(reset_usb[1], 0x03);
+        assert_eq!((reset_usb[4], reset_usb[5]), (0, 0));
+        assert_eq!(&reset_usb[6..9], &LIGHTBAR_DEFAULT);
+
+        // Without a lightbar colour, LED flag stays clear (0x01).
+        let no_led = rumble_report(Sony::DualShock4, false, 32, 0x8000, 0, Triggers::default());
+        assert_eq!(no_led[1], 0x01);
+        assert_eq!(&no_led[6..9], &[0, 0, 0]);
     }
 
     #[test]
