@@ -725,6 +725,7 @@ impl HostPipeline {
                     });
                 }
             }
+            super::wine_samplers::know(&host.device, &t.static_samplers);
             places.extend(super::samplers::places(&host.device, &t.static_samplers));
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
