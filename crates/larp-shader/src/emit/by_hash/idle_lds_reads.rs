@@ -56,11 +56,9 @@
     0xeae3498e6553afa8, // CS_CalcRasterClassificationListCounts
     0xe798cc38df9dabc0, // CS_LightMapPropagate
     0xf8f50ab85e7b10bb, // CS_DrawBatch
-    // The two TV_Tiled programs also as lane pairs (`Rule::LanePairs`): every lane of the wave
-    // gets to each `ds_read`, the ones the console keeps out by EXEC with the address registers
-    // they last held. Both have the same tile code.
-    0x5dc3b25986622949, // CS_TV_Tiled
-    0x6f225b641c5b0708, // CS_TransmissionVolumetrics_Tiled_LocalLights
+    // The two TV_Tiled programs above also run as lane pairs (`Rule::LanePairs`): every lane of
+    // the wave gets to each `ds_read`, the ones the console keeps out by EXEC with the address
+    // registers they last held. The same for:
     0x5c6224a6bc3a4066, // CS_AlphaTransmissionDepthTileGenerationMip1
     0x9bdd33d77fb8ca0f, // CS_AlphaTransmissionDepthTileGenerationMip25
 ]
