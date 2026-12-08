@@ -2351,7 +2351,6 @@ fn create() -> windows::core::Result<Host> {
         let device = create_host_device()?;
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
-        crate::pipeline::wine_samplers::prime(&device);
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
