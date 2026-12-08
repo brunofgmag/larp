@@ -617,7 +617,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod title_piece_tests {
     use super::{
         Allocator, BLOCK, larp_d3d12ma_blocks, larp_d3d12ma_bytes, larp_d3d12ma_create, piece_for, plain_desc,
         title_textures_flag,
@@ -710,8 +710,8 @@ mod tests {
             larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK, &mut raw).ok().expect("the allocator");
             let allocator = Allocator(raw);
             let heaps = || {
-                let (mut count, mut bytes) = (0u64, 0u64);
-                larp_d3d12ma_blocks(raw, &mut count, &mut bytes);
+                let (mut count, mut bytes, mut spare) = (0u64, 0u64, 0u64);
+                larp_d3d12ma_blocks(raw, &mut count, &mut bytes, &mut spare);
                 count
             };
             let taken = || {
