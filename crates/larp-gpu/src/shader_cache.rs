@@ -560,6 +560,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
+            direct_constants: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),

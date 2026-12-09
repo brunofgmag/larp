@@ -1799,7 +1799,7 @@ mod direct_tests {
             Arc::new(Shader {
                 stage,
                 hash: stage.to_owned(),
-                container: Vec::new(),
+                container: Vec::new().into(),
                 translated: translated(host),
                 quad: OnceLock::new(),
                 lists: translated(lists),
@@ -1853,7 +1853,7 @@ mod direct_tests {
         Arc::new(Shader {
             stage: "stage",
             hash: "stage".to_owned(),
-            container: Vec::new(),
+            container: Vec::new().into(),
             translated: cell,
             quad: OnceLock::new(),
             lists: OnceLock::new(),
