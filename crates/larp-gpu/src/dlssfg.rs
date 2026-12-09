@@ -2405,10 +2405,20 @@ pub(crate) fn present(
                         }
                     }
                     Of::Mvfg(context) => {
+                        // MVFG moves all it is given, the interface too. As with
+                        // DittoSR, it is given the picture without the interface,
+                        // and the interface is put back over each generated frame,
+                        // unmoved ([`crate::mvfg::interface`]).
+                        let bare = hudless.as_ref().filter(|h| {
+                            crate::mvfg::interface_ready() && {
+                                let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
+                                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+                            }
+                        });
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
-                            picture: &pictures.kept,
+                            picture: bare.unwrap_or(&pictures.kept),
                             outputs: &pictures.generated,
                             size,
                             format,
@@ -2419,6 +2429,15 @@ pub(crate) fn present(
                             reset,
                         };
                         failure = context.generate(list, &frame).err();
+                        if let (None, Some(bare)) = (&failure, bare)
+                            && let Err(why) =
+                                crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated, size, format)
+                        {
+                            static SAID: AtomicBool = AtomicBool::new(false);
+                            if !SAID.swap(true, Relaxed) {
+                                tracing::warn!("MVFG frame generation: the interface not put back ({why})");
+                            }
+                        }
                     }
                 }
                 let to_show: Vec<_> = pictures
