@@ -1630,6 +1630,22 @@ impl HostHeap {
         self.keep_shown(index, buffer);
     }
 
+    /// Makes dynamic slot `index` a mip-0 2D SRV of `texture` (with optional format/mapping overrides).
+    pub(crate) fn texture2d_srv_at(&self, index: u32, texture: &ID3D12Resource, format: Option<DXGI_FORMAT>, mapping: Option<u32>) {
+        let Some(host) = host() else { return };
+        // SAFETY: a live texture and a dynamic slot of our heap.
+        let tex_desc = unsafe { texture.GetDesc() };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format.filter(|f| f.0 != 0).unwrap_or(tex_desc.Format), ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: mapping.unwrap_or(D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING),
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 } },
+        };
+        unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), self.cpu(index)) };
+        crate::shows::wrote(self.cpu(index), Some(texture), "as a hudless HDR scene view");
+        self.set_shift(index, 0);
+        self.keep_shown(index, texture);
+    }
+
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
@@ -4050,6 +4066,18 @@ pub(crate) fn texture_use(view: &View) -> Option<TextureUse> {
     }
     let side = TextureSide::of(shown, placed.is_some());
     Some(TextureUse { placed, side })
+}
+
+/// Resolves a texture SRV `view` to its underlying host resource, format override, and mapping.
+pub(crate) fn hdr_scene_source(view: &View) -> Option<(ID3D12Resource, Option<DXGI_FORMAT>, Option<u32>)> {
+    let tex_use = texture_use(view)?;
+    let tex = tex_use.side.alias.and_then(|src| crate::resource::host_resource(src as crate::object::This).cloned())
+        .or_else(|| tex_use.side.copy.as_ref().map(|c| c.texture.clone()))?;
+    let (format, mapping) = match tex_use.placed.as_ref().unwrap_or(view) {
+        View::Shader(_, Some(words)) => { let d = srv_desc(words); (Some(d.Format).filter(|f| f.0 != 0), Some(d.Shader4ComponentMapping)) }
+        _ => (None, None),
+    };
+    Some((tex, format, mapping))
 }
 
 /// Diagnostics builds: at every use of a
