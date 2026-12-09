@@ -402,28 +402,59 @@ fn library_path(library: Library) -> Result<String, String> {
 /// The effect libraries AMD's loader asks for by name alone.
 const EFFECTS: [&str; 2] = ["amd_fidelityfx_upscaler_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"];
 
+/// The effect libraries ([`EFFECTS`]) that sit in the folder of the loader at
+/// `loader`.
+fn effects_beside(loader: &str) -> Vec<std::path::PathBuf> {
+    let Some(folder) = std::path::Path::new(loader).parent() else { return Vec::new() };
+    EFFECTS.iter().map(|name| folder.join(name)).filter(|path| path.is_file()).collect()
+}
+
 /// Loads the effect libraries that sit beside the loader at `loader`, so the
 /// loader finds them already loaded. It asks for them by name alone, and a
 /// bare name is looked for beside `larp.exe`, not beside the loader: from any
 /// other folder the runtime offered no upscaler and no frame generation.
+/// Each library is logged, so a user's log shows that this ran, and one that
+/// does not load is logged with the system's error code.
 fn load_effects_beside(loader: &str) {
-    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
-    let Some(folder) = std::path::Path::new(loader).parent() else { return };
-    for name in EFFECTS {
-        let path = folder.join(name);
-        if !path.is_file() {
-            continue;
-        }
-        let w = wide(&path.display().to_string());
-        // SAFETY: a terminated path; the module stays loaded for the run.
-        if unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) }.is_null() {
-            tracing::warn!("FidelityFX: {} could not be loaded", path.display());
+    for path in effects_beside(loader) {
+        match load_library(&path.display().to_string()) {
+            Ok(_) => tracing::info!(
+                "FidelityFX: {} loaded before the loader asks for it",
+                path.display()
+            ),
+            Err(code) => tracing::warn!(
+                "FidelityFX: {} could not be loaded (system error {code})",
+                path.display()
+            ),
         }
     }
 }
 
+/// Loads the library at `path`, with the altered search that finds the
+/// libraries it links to in its own folder. The module stays loaded for the
+/// run. On failure, the system's error code.
+fn load_library(path: &str) -> Result<usize, u32> {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
+    };
+    let w = wide(path);
+    // SAFETY: a terminated path.
+    let module = unsafe {
+        LoadLibraryExW(
+            w.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_WITH_ALTERED_SEARCH_PATH,
+        )
+    };
+    if module.is_null() {
+        // SAFETY: read on the thread of the failed call, before any other call.
+        return Err(unsafe { GetLastError() });
+    }
+    Ok(module as usize)
+}
+
 fn load(library: Library) -> Result<String, String> {
-    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;
     let path = library_path(library)?;
     if !std::path::Path::new(&path).is_file() {
@@ -432,14 +463,8 @@ fn load(library: Library) -> Result<String, String> {
     if library == Library::Amd {
         load_effects_beside(&path);
     }
-    let w = wide(&path);
-    // SAFETY: a terminated path. The altered search finds the libraries the
-    // loader itself links to in its own folder.
-    let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
-    if module.is_null() {
-        return Err(format!("{path} could not be loaded"));
-    }
-    let module = module as usize;
+    let module = load_library(&path)
+        .map_err(|code| format!("{path} could not be loaded (system error {code})"))?;
     let (create, destroy, configure, query, dispatch) = (
         export(module, c"ffxCreateContext")?,
         export(module, c"ffxDestroyContext")?,
@@ -471,5 +496,38 @@ fn load(library: Library) -> Result<String, String> {
         // (DittoSR lists no frame generation versions: its own context is
         // made where its ini has `frame_gen=1`.)
         Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
+    }
+}
+
+#[cfg(test)]
+mod effects_tests {
+    use super::{EFFECTS, effects_beside, load_library};
+
+    /// The effect libraries are taken from the loader's folder, and only the
+    /// ones that are there.
+    #[test]
+    fn the_effects_come_from_the_loaders_folder() {
+        let folder = std::env::temp_dir().join(format!("larp-ffx-effects-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("the folder");
+        std::fs::write(folder.join(EFFECTS[1]), b"").expect("an effect library");
+        let loader = folder.join("amd_fidelityfx_loader_dx12.dll");
+        let found = effects_beside(&loader.display().to_string());
+        std::fs::remove_dir_all(&folder).expect("the folder removed");
+        assert_eq!(found, [folder.join(EFFECTS[1])]);
+    }
+
+    /// A file that is no library fails to load, and the failure carries the
+    /// system's code for it, which the warning prints.
+    #[test]
+    fn a_library_that_does_not_load_gives_the_system_error() {
+        use windows_sys::Win32::Foundation::ERROR_BAD_EXE_FORMAT;
+        let folder =
+            std::env::temp_dir().join(format!("larp-ffx-not-a-library-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("the folder");
+        let path = folder.join(EFFECTS[0]);
+        std::fs::write(&path, b"not a library").expect("a file that is no library");
+        let got = load_library(&path.display().to_string());
+        std::fs::remove_dir_all(&folder).expect("the folder removed");
+        assert_eq!(got, Err(ERROR_BAD_EXE_FORMAT));
     }
 }
