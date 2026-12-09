@@ -465,6 +465,85 @@ larp_find_proton() {
   return 1
 }
 
+# Whether play.log $1 shows a run that ended before its first frame (#4000):
+# larp's stall watch said no frame was begun in frame 1, and no swap chain
+# was ever made. One grep each, never a pipe into `grep -q` (under pipefail
+# the first grep's SIGPIPE would read as "not found"); -a because the log has
+# colour escapes and CRLF line ends.
+larp_log_no_first_frame() {
+  local log="$1"
+  [[ -r "$log" ]] || return 1
+  if ! grep -aqE 'stall: no frame begun for [0-9]+ s \(frame 1\)' "$log"; then
+    return 1
+  fi
+  if grep -aqF 'swap chain: presenting' "$log"; then
+    return 1
+  fi
+  return 0
+}
+
+# The newest shader-fixed GE-Proton (larp_ge_proton_fixed) under the usual
+# Steam roots' compatibilitytools.d or the system-wide folder, newest by the
+# folder's name whichever root it is under; nothing (status 1) when none.
+larp_find_fixed_ge_proton() {
+  local root name cand
+  local system="${LARP_SYSTEM_COMPAT_TOOLS:-/usr/share/steam/compatibilitytools.d}"
+  local -a roots=(
+    "$HOME/.local/share/Steam/compatibilitytools.d"
+    "$HOME/.steam/root/compatibilitytools.d"
+    "$HOME/.steam/steam/compatibilitytools.d"
+    "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/compatibilitytools.d"
+    "$system"
+  )
+  while IFS=$'\t' read -r name cand; do
+    if [[ -f "$cand/proton" ]] && larp_ge_proton_fixed "$name"; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done < <(
+    for root in "${roots[@]}"; do
+      compgen -G "$root/GE-Proton*" 2>/dev/null || true
+    done | while IFS= read -r cand; do
+      printf '%s\t%s\n' "${cand##*/}" "$cand"
+    done | sort -t$'\t' -k1,1Vr
+  )
+  return 1
+}
+
+# After a run: when play.log $1 shows that the run under the Proton at $2
+# ended before its first frame (larp_log_no_first_frame), says so on stderr
+# with what is known (#4000): on one NVIDIA machine Proton Experimental
+# experimental-11.0-20261123b never began frame 1 (title's watchdog at
+# +0x2215c35) where GE-Proton 11-17 presents with the same prefix and caches;
+# why is not known yet. Names a shader-fixed GE-Proton to try when one is
+# installed. Says nothing after any other run; always status 0.
+larp_no_first_frame_hint() {
+  local log="$1" proton="$2" name ver="" ge
+  larp_log_no_first_frame "$log" || return 0
+  name="${proton##*/}"
+  if [[ -r "$proton/version" ]]; then
+    ver="$(head -n 1 "$proton/version" 2>/dev/null || true)"
+  fi
+  {
+    printf 'note: larp ended before its first frame under %s%s\n' "$name" "${ver:+ ($ver)}"
+    printf '      (play.log: "stall: no frame begun ... (frame 1)", and no swap chain was made).\n'
+    if larp_ge_proton_fixed "$name"; then
+      printf '      Please report it with the logs (larp.exe zip-logs) and a PROTON_LOG=1 run.\n'
+    else
+      printf '      Seen with Proton Experimental experimental-11.0-20261123b, where GE-Proton 11-17\n'
+      printf '      presents on the same machine (#4000). The cause is not known yet.\n'
+      ge="$(larp_find_fixed_ge_proton || true)"
+      if [[ -n "$ge" ]]; then
+        printf '      Try this GE-Proton: PROTONPATH=%q linux/run.sh ...\n' "$ge"
+      else
+        printf '      Try GE-Proton 11-16 or newer: unpack it into ~/.local/share/Steam/compatibilitytools.d\n'
+        printf '      and set PROTONPATH to its folder.\n'
+      fi
+    fi
+  } >&2
+  return 0
+}
+
 larp_detect_gpu() {
   local override="${LARP_LINUX_GPU:-auto}"
   override="${override,,}"
@@ -510,6 +589,16 @@ larp_has_native_d3dcompiler() {
     size="$(wc -c < "$dll" 2>/dev/null || echo 0)"
   fi
   [[ "$size" -ge 1000000 ]]
+}
+# Whether the prefix's user.reg (arg 1) reports Windows 11 to larp.exe (Wine's per-program
+# AppDefaults "Version"), as linux/run.sh sets it on AMD for FSR frame generation.
+larp_has_win11_appdefault() {
+  [[ -f "$1" ]] || return 1
+  awk '
+    /^\[/ { inside = (tolower($0) ~ /^\[software\\+wine\\+appdefaults\\+larp\.exe\]/) ; next }
+    inside && tolower($0) ~ /^"version"="win11"/ { found = 1 }
+    END { exit found ? 0 : 1 }
+  ' "$1"
 }
 larp_has_old_d3dcompiler() {
   local dll

@@ -362,6 +362,19 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
   larp_inhibit_idle_start || true
 fi
 
+# AMD's FidelityFX frame generation reads the Windows build and does not start on a Windows 10
+# build, which is what a Proton prefix reports ("the context could not be made (FidelityFX 6)").
+# Report Windows 11 to larp.exe only (Wine's per-program setting), once per prefix.
+# LARP_WIN11=0 leaves the prefix as it is.
+if [[ "$DRY_RUN" -eq 0 && "$GPU_VENDOR" == "amd" && -n "${LARP_FSR_PATH:-}" && "${LARP_WIN11:-1}" != "0" ]]     && ! larp_has_win11_appdefault "$WINEPREFIX/pfx/user.reg"; then
+  printf 'Reporting Windows 11 to larp.exe for FSR frame generation (LARP_WIN11=0 skips this)...
+'
+  if ! umu-run reg add 'HKCU\Software\Wine\AppDefaults\larp.exe' /v Version /t REG_SZ /d win11 /f >/dev/null 2>&1; then
+    printf 'warning: could not set Windows 11 for larp.exe: FSR frame generation may not start.
+' >&2
+  fi
+fi
+
 set +e
 umu-run cmd /c "$BATCH_WIN"
 UMU_RC=$?
@@ -369,6 +382,10 @@ set -e
 
 sleep 0.2
 LARP_RC="$(sed -n 's/^\[larp exited with code \([0-9-]*\)\].*/\1/p' "$LARP_LINUX_LOG" | tail -n 1 | tr -d '\r')"
+
+# A run that ended before its first frame (#4000): say what is known and which
+# Proton to try, whatever the exit status was.
+larp_no_first_frame_hint "$LARP_LINUX_LOG" "$PROTON_DIR"
 
 if [[ "$UMU_RC" -ne 0 ]]; then
   exit "$UMU_RC"

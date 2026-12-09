@@ -432,5 +432,75 @@ fake_proton "$cachy" fsr4
 printf '1795000000 cachyos-11.0-20261201-slr\n' >"$cachy/version"
 check "AMD FSR 4: a current proton-cachyos before GE-Proton10 (not shader-fixed)" "$(pick "$home" amd)" "$cachy"
 
+# --- #4000: the hint after a run that ended before its first frame ----------
+
+# larp_no_first_frame_hint on log $2 and Proton $3 in home $1; prints its
+# stderr, then "rc=0" when it came back (called plainly under set -euo
+# pipefail, as linux/run.sh calls it: an abort inside it leaves no "rc=0").
+hint() {
+  local home="$1" log="$2" proton="$3"
+  (
+    export HOME="$home"
+    export LARP_SYSTEM_COMPAT_TOOLS="$home/system-compat"
+    # shellcheck source=/dev/null
+    source "$COMMON"
+    larp_no_first_frame_hint "$log" "$proton" 2>&1
+    echo "rc=0"
+  )
+}
+
+# The first line of $1, or "<nothing>".
+first_line() {
+  local line=""
+  IFS= read -r line <<<"$1" || true
+  printf '%s\n' "${line:-<nothing>}"
+}
+
+# Whether $1 holds $2: prints yes or no.
+holds() {
+  if [[ "$1" == *"$2"* ]]; then
+    printf 'yes\n'
+  else
+    printf 'no\n'
+  fi
+}
+
+home="$(fake_home)"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+printf '1795610945 experimental-11.0-20261123b\n' >"$experimental/version"
+logs="$home/logs"
+mkdir -p "$logs"
+# As play.log has them: colour escapes around the level, CRLF line ends.
+printf '\033[33m WARN\033[0m larp_gpu::stall: stall: no frame begun for 20 s (frame 1); the submitting thread is between submissions (of 0 lists) for 20017.1 ms\r\n[larp exited with code -1073741819]\r\n' >"$logs/frame0.log"
+printf ' INFO larp_gpu::host: swap chain: presenting to a window width=1920 height=1080\r\n WARN larp_gpu::stall: stall: no frame begun for 20 s (frame 1); the submitting thread\r\n' >"$logs/presented.log"
+printf ' INFO larp_gpu::host: swap chain: presenting to a window\r\n WARN larp_gpu::stall: stall: no frame begun for 20 s (frame 4711); the submitting thread\r\n' >"$logs/later.log"
+printf ' INFO larp_gpu::host: host device: D3D12 device made\r\n[larp exited with code 0]\r\n' >"$logs/clean.log"
+: >"$logs/empty.log"
+
+got="$(hint "$home" "$logs/frame0.log" "$experimental")"
+check "#4000 hint: a frame-0 stall under Experimental is named with its version" \
+  "$(first_line "$got")" "note: larp ended before its first frame under Proton - Experimental (1795610945 experimental-11.0-20261123b)"
+check "#4000 hint: without a GE-Proton installed, says which to install" "$(holds "$got" "Try GE-Proton 11-16 or newer")" "yes"
+check "#4000 hint: status 0 after a frame-0 stall" "$(holds "$got" "rc=0")" "yes"
+
+fake_proton "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-3" fsr4
+got="$(hint "$home" "$logs/frame0.log" "$experimental")"
+check "#4000 hint: GE-Proton before 11-16 is not offered" "$(holds "$got" "PROTONPATH=")" "no"
+fake_proton "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-17" fsr4
+fake_proton "$home/system-compat/GE-Proton11-16" fsr4
+got="$(hint "$home" "$logs/frame0.log" "$experimental")"
+check "#4000 hint: offers the newest shader-fixed GE-Proton installed" \
+  "$(holds "$got" "PROTONPATH=$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-17 ")" "yes"
+
+got="$(hint "$home" "$logs/frame0.log" "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-17")"
+check "#4000 hint: under a shader-fixed GE-Proton, asks for a report instead" "$(holds "$got" "Please report it")" "yes"
+check "#4000 hint: under a shader-fixed GE-Proton, offers no other Proton" "$(holds "$got" "PROTONPATH=")" "no"
+
+check "#4000 hint: silent when a swap chain was made" "$(hint "$home" "$logs/presented.log" "$experimental")" "rc=0"
+check "#4000 hint: silent for a stall in a later frame" "$(hint "$home" "$logs/later.log" "$experimental")" "rc=0"
+check "#4000 hint: silent after a clean run" "$(hint "$home" "$logs/clean.log" "$experimental")" "rc=0"
+check "#4000 hint: silent for an empty log" "$(hint "$home" "$logs/empty.log" "$experimental")" "rc=0"
+check "#4000 hint: silent when there is no log" "$(hint "$home" "$logs/none.log" "$experimental")" "rc=0"
+
 printf '\n%d passed, %d failed\n' "$passes" "$failures"
 [[ "$failures" -eq 0 ]]
