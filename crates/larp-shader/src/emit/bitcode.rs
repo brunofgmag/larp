@@ -477,7 +477,9 @@ impl Module {
     }
 
     /// Each `cbufferLoadLegacy` on `handle`, before any clean-up: its constant row, and the
-    /// value added to that row if the row is `row + value` (`None` for a constant row).
+    /// value added to that row if the row is `row + value` (`None` for a constant row). A row
+    /// that `Shader::op` clamped to the last vector (`umin` with a constant) is read through
+    /// the clamp.
     #[cfg(test)]
     pub(super) fn cbuffer_rows(&self, handle: V) -> Vec<(i64, Option<V>)> {
         self.insts.iter().filter_map(|inst| {
@@ -485,7 +487,7 @@ impl Module {
             if !self.funcs[*func as usize].name.starts_with("dx.op.cbufferLoadLegacy.") || args.get(1) != Some(&handle) {
                 return None;
             }
-            let row = *args.get(2)?;
+            let row = self.unclamped(*args.get(2)?);
             if let Some(r) = self.int_value(row) {
                 return Some((r, None));
             }
@@ -493,6 +495,24 @@ impl Module {
             let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op else { return None };
             Some((self.int_value(a)?, Some(b)))
         }).collect()
+    }
+
+    /// `v` without the clamp of `Shader::op` around it, if it has one: the first operand of a
+    /// `dx.op.binary.i32` `umin` (opcode 40) whose bound is a constant.
+    #[cfg(test)]
+    fn unclamped(&self, v: V) -> V {
+        let V::Inst(i) = v else { return v };
+        let Op::Call(func, args) = &self.insts[i as usize].op else { return v };
+        match args.as_slice() {
+            [code, x, bound]
+                if self.funcs[*func as usize].name.starts_with("dx.op.binary.i32")
+                    && self.int_value(*code) == Some(40)
+                    && self.int_value(*bound).is_some() =>
+            {
+                *x
+            }
+            _ => v,
+        }
     }
 
     /// Gives constant `old` the content of `new` (both stay valid).
