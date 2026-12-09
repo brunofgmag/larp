@@ -2661,10 +2661,10 @@ fn direct_memo_against_a_map() {
             direct.as_nanos() as f64 / n,
             100.0 * hits as f64 / n,
             if shared_n > 0 { 100.0 * shared_hits as f64 / shared_n as f64 } else { 0.0 },
-            memo.slots.capacity() * std::mem::size_of::<DirectSlot>() >> 10,
+            (memo.slots.capacity() * std::mem::size_of::<DirectSlot>()) >> 10,
             mapped.as_nanos() as f64 / n,
             100.0 * map_hits as f64 / n,
-            map.capacity() * (std::mem::size_of::<((u64, u32, u32), Option<u64>)>() + 1) >> 10,
+            (map.capacity() * (std::mem::size_of::<((u64, u32, u32), Option<u64>)>() + 1)) >> 10,
         );
     }
     let view = |k: u64| (0x1_0000 + 256 * k, 64, 48);
