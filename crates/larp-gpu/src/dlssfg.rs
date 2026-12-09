@@ -92,6 +92,7 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_TYPE};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
@@ -1179,6 +1180,7 @@ struct Made {
     generator: Generator,
     /// The pictures' width, height and format.
     picture: (u32, u32, i32),
+    color_space: i32,
     render: [u32; 2],
     /// FSR's creation flags ([`crate::fsrfg::flags`]); 0 for DLSS.
     flags: u32,
@@ -1721,6 +1723,7 @@ struct Evaluation<'a> {
     earlier_to_clip: [[f32; 4]; 4],
     reset: bool,
     count: u32,
+    color_space: DXGI_COLOR_SPACE_TYPE,
     /// The colour without the interface (`crate::hudless`), read as
     /// `DLSSG.HUDLess`; none: the input stays empty.
     hudless: Option<&'a ID3D12Resource>,
@@ -1781,7 +1784,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_f32(c"DLSSG.CameraFar", view.far);
     map.set_f32(c"DLSSG.CameraFOV", view.fov);
     map.set_f32(c"DLSSG.CameraAspectRatio", view.aspect);
-    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0));
+    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(color_buffers_hdr(DXGI_FORMAT(e.pictures.made_for.2), e.color_space)));
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
@@ -1805,6 +1808,10 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     unsafe { (ngx.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) }
 }
 
+pub(crate) fn color_buffers_hdr(format: DXGI_FORMAT, color_space: DXGI_COLOR_SPACE_TYPE) -> bool {
+    (format == DXGI_FORMAT_R16G16B16A16_FLOAT && color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) || crate::hdr::is_hdr10_pq(format, color_space)
+}
+
 /// Why a generation failed where NGX's evaluation returned the failure
 /// `result`.
 fn evaluation_failure(result: u32) -> String {
@@ -1818,6 +1825,15 @@ fn a_failed_evaluation_names_its_result() {
         evaluation_failure(0xBAD0_0005)
             .starts_with("an evaluation returned 0xbad00005 (InvalidParameter: ")
     );
+}
+
+#[cfg(test)]
+#[test]
+fn dlssg_color_buffers_hdr_pairs_format_and_color_space() {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 as PQ, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 as G22, DXGI_FORMAT_R8G8B8A8_UNORM as F8, DXGI_FORMAT_R10G10B10A2_UNORM as F10, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 as G10};
+    for (f, cs, exp) in [(F8, PQ, false), (F10, G22, false), (F10, G10, false), (F10, PQ, true), (DXGI_FORMAT_R16G16B16A16_FLOAT, G10, true), (DXGI_FORMAT_R16G16B16A16_FLOAT, G22, false)] {
+        assert_eq!(color_buffers_hdr(f, cs), exp);
+    }
 }
 
 /// A plane the title lays over its picture (a title texture's host copy)
@@ -2105,7 +2121,8 @@ pub(crate) fn present(
     // since its last present, if any, is it (`crate::hudless`). Consumed
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
-    let hudless = crate::hudless::presented(&shown.texture);
+    let color_space = crate::hdr::swap_chain_color_space();
+    let (hudless, hudless_missing) = crate::hudless::presented(&shown.texture, format, color_space);
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
@@ -2144,7 +2161,7 @@ pub(crate) fn present(
         p.earlier = None;
         false
     };
-    if plain {
+    if plain || (over.is_empty() && hudless_missing) {
         return aside(p, &STEPPED_ASIDE);
     }
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
@@ -2183,6 +2200,7 @@ pub(crate) fn present(
     let wanted = Made {
         generator,
         picture,
+        color_space: color_space.0,
         render: inputs.render,
         flags: match generator {
             Generator::Dlss | Generator::Mvfg => 0,
@@ -2271,6 +2289,7 @@ pub(crate) fn present(
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
                             reset,
                             count: each,
+                            color_space,
                             hudless: hudless.as_ref(),
                         };
                         for index in 1..=each {

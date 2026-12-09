@@ -2043,6 +2043,11 @@ impl Sent {
         }
     }
 
+    fn current_constants(&self, compute: bool, param: u32) -> Option<&[u32]> {
+        let had = self.had[usize::from(compute)].get(param as usize)?;
+        (had.kind == Arg::Constants as u8).then_some(had.words.as_slice())
+    }
+
     fn at(&mut self, compute: bool, param: u32) -> &mut Had {
         let had = &mut self.had[usize::from(compute)];
         if had.len() <= param as usize {
@@ -6500,6 +6505,60 @@ impl State {
         crate::hudless::before_target_draw(list, target as This, p, triangle);
     }
 
+    /// Replays `HDR_DISPLAY_OUTPUT` into an `ALLOW_RENDER_TARGET` HUDless texture with `t257` swapped to the clean HDR scene snapshot.
+    fn after_shown_target(&mut self, list: &HostList, count: u32, instances: u32, from: u32, first_instance: u32) {
+        if self.depth != 0 || self.heaps[0] == 0 { return; }
+        let &[target] = self.targets.as_slice() else { return };
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This).filter(|p| p.hudless == crate::hudless::PipelineKind::HdrDisplayOutput) else { return };
+        let slot = crate::hudless::HDR_SCENE_TABLE_SLOT;
+        let Some(&Root::Table(table)) = self.roots_ref(false).get(usize::from(slot)) else { return };
+        let Some((src_tex, srv_format, srv_mapping)) = table.checked_add(crate::hudless::HDR_SCENE_TABLE_INDEX as u64 * 32).and_then(crate::descriptor::view).and_then(|v| crate::descriptor::host::hdr_scene_source(&v)) else { return };
+        let (Some(host), Some(ps_stage)) = (crate::host::host(), p.stages.iter().find(|s| s.shader.stage == "pixel")) else { return };
+        let Some(tables_param) = ps_stage.root_srvs.iter().find(|&&(s, _)| s == larp_shader::emit::SLOT_TABLES).map(|&(_, param)| param) else { return };
+        let (Some((ud_param, ud_dwords)), Some(ud_entry)) = (ps_stage.user_data, ps_stage.translated().host.user_data.iter().find(|u| u.root == RootType::Table && u.slot == slot)) else { return };
+        let Some(ud_base) = self.sent.current_constants(false, ud_param).filter(|b| b.len() == ud_dwords as usize && (ud_entry.index as usize) < b.len()) else { return };
+        let (mut ud_values, heap) = (ud_base.to_vec(), crate::descriptor::heap(self.heaps[0] as This));
+        let (Some(host_heap), heap_key) = (heap.host(), std::ptr::from_ref(heap) as usize) else { return };
+        let at = match self.table_slots[0].get(usize::from(slot)).filter(|s| s.table == table).map(|s| s.described) {
+            Some(Described::Transient(_)) => At::Slot(slot), Some(Described::Persistent(i)) => At::Persistent(i), _ => return,
+        };
+        let Some(table_plan) = ps_stage.plan.tables.iter().find(|tp| tp.slot == slot) else { return };
+        let Some(replay) = crate::hudless::begin_hdr_replay(list, target as This, &src_tex) else { return };
+        let (base_words, viewed): (Vec<u32>, Vec<(u32, ResourceType)>) = {
+            let built = self.built_ref(false, at);
+            let viewed = built.bytes.iter().filter(|&&k| {
+                let ku = usize::from(k);
+                ku != crate::hudless::HDR_SCENE_TABLE_INDEX && (table_plan.every_slot || table_plan.slot_bits.get(ku / 64).is_some_and(|w| w & (1 << (ku % 64)) != 0)) && table_plan.named.get(ku).is_some_and(Option::is_some)
+            }).filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))).collect();
+            (built.words.clone(), viewed)
+        };
+        let Some(srv_slot) = self.single(heap_key, host_heap) else { return };
+        host_heap.texture2d_srv_at(srv_slot, &replay.scene, srv_format, srv_mapping);
+        let mut patched_words = crate::hudless::patch_hdr_table_words(&base_words, table_plan.named.len(), host_heap.title_null(), srv_slot);
+        for (k, kind) in viewed {
+            let Some(word) = self.view_entry(list, host_heap, heap_key, table + u64::from(k) * 32, kind) else { return };
+            if let Some(w) = patched_words.get_mut(k as usize) { *w = word; }
+        }
+        let Some((chunk, offset)) = self.put(list, heap_key, host_heap, &patched_words) else { return };
+        let Some(&tables_view) = self.list_views.get(&(heap_key, chunk)) else { return };
+        ud_values[ud_entry.index as usize] = (offset * 8) as u32;
+        crate::cardzones::own(list, crate::hudless::CARD_COPY);
+        // SAFETY: an open list with `HDR_DISPLAY_OUTPUT`'s state still bound; `replay.output` transitions `COPY_DEST -> RENDER_TARGET -> COPY_DEST`.
+        unsafe {
+            self.sent.constants(list, false, ud_param, &ud_values);
+            self.sent.set(list, false, tables_param, Arg::Table, host_heap.gpu_handle(tables_view).ptr);
+            list.list.ResourceBarrier(&[crate::host::transition(&replay.output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            let rtv = host.rtv(0, Some(&replay.output), None);
+            list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+        }
+        crate::query::outside(list, || unsafe { list.list.DrawInstanced(count, instances, from, first_instance) });
+        unsafe { list.list.ResourceBarrier(&[crate::host::transition(&replay.output, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]) };
+        self.targets_viewed(list);
+        list.keep(&replay.output);
+        list.keep(&replay.scene);
+        crate::hudless::finish_hdr_replay(list, replay, p);
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -6513,8 +6572,9 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        let triangle = vertices == 3 && instances == 1;
         if crate::hudless::wanted() {
-            self.before_shown_target(list, vertices == 3 && instances == 1);
+            self.before_shown_target(list, triangle);
         }
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
@@ -6564,6 +6624,9 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
+            if crate::hudless::wanted() && triangle {
+                self.after_shown_target(list, count, instances, from, first_instance);
+            }
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         self.queried(list, ran);

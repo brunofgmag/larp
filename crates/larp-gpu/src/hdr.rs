@@ -5,18 +5,20 @@
 //! Ported from Darner (`host/hdr.rs`, GPL-3.0-or-later).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
     DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
 };
 use windows::core::Interface;
 
-static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
+const fn pack_surface(f: DXGI_FORMAT, cs: DXGI_COLOR_SPACE_TYPE) -> u64 { ((f.0 as u32 as u64) << 32) | (cs.0 as u32 as u64) }
+static SWAP_CHAIN_SURFACE: AtomicU64 = AtomicU64::new(pack_surface(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709));
 
 /// Whether HDR10 output was opted in via `LARP_HDR=1`.
 pub fn hdr_enabled() -> bool {
@@ -35,6 +37,7 @@ fn asked_on(value: &str) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::asked_on;
 
@@ -50,9 +53,19 @@ mod tests {
     }
 }
 
+pub fn swap_chain_surface() -> (DXGI_FORMAT, DXGI_COLOR_SPACE_TYPE) {
+    let raw = SWAP_CHAIN_SURFACE.load(Ordering::Relaxed);
+    (DXGI_FORMAT((raw >> 32) as i32), DXGI_COLOR_SPACE_TYPE(raw as i32))
+}
+pub fn swap_chain_color_space() -> DXGI_COLOR_SPACE_TYPE { swap_chain_surface().1 }
+pub fn is_hdr10_pq(format: DXGI_FORMAT, cs: DXGI_COLOR_SPACE_TYPE) -> bool {
+    format == DXGI_FORMAT_R10G10B10A2_UNORM && cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+}
+
 /// Whether the swap chain is currently presenting in HDR10 (PQ / BT.2020).
 pub fn hdr_active() -> bool {
-    HDR_ACTIVE.load(Ordering::Relaxed)
+    let (f, cs) = swap_chain_surface();
+    is_hdr10_pq(f, cs)
 }
 
 /// SDR UI paper white brightness in nits on an HDR10 output (`LARP_HDR_PAPER_WHITE`, 80..=500, default 150).
@@ -133,17 +146,30 @@ pub fn display_info() -> Option<[f32; 3]> {
     })
 }
 
+pub(crate) fn negotiate_swap_chain_surface(format: DXGI_FORMAT, display_hdr10: bool, mut set_cs: impl FnMut(DXGI_COLOR_SPACE_TYPE) -> bool) -> (DXGI_FORMAT, DXGI_COLOR_SPACE_TYPE) {
+    let cs = if format == DXGI_FORMAT_R16G16B16A16_FLOAT { DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 }
+    else if display_hdr10 && format == DXGI_FORMAT_R10G10B10A2_UNORM && set_cs(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) { return (format, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020); }
+    else { DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 };
+    let _ = set_cs(cs);
+    (format, cs)
+}
+#[cfg(test)]
+pub(crate) fn swap_chain_surface_raw() -> u64 { SWAP_CHAIN_SURFACE.load(Ordering::Relaxed) }
+#[cfg(test)]
+pub(crate) fn restore_swap_chain_surface_raw(raw: u64) { SWAP_CHAIN_SURFACE.store(raw, Ordering::Relaxed); }
+
 /// Configures the swap chain color space for HDR10 when `LARP_HDR=1` is active
 /// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
 pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
-    let want_hdr = display_info().is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
-    let cs = if want_hdr {
-        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
-    } else {
-        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
-    };
-    let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
-    HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
+    let _ = apply_swap_chain_with(swap_chain, format, display_info().is_some());
+}
+
+pub(crate) fn apply_swap_chain_with(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT, display_hdr10: bool) -> (DXGI_FORMAT, DXGI_COLOR_SPACE_TYPE) {
+    let want_hdr = display_hdr10 && format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    // SAFETY: live DXGI swap chain.
+    let (fmt, cs) = negotiate_swap_chain_surface(format, display_hdr10, |c| unsafe { swap_chain.SetColorSpace1(c) }.is_ok());
+    SWAP_CHAIN_SURFACE.store(pack_surface(fmt, cs), Ordering::Relaxed);
+    let ok = cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
     if want_hdr {
         if ok {
             tracing::info!("swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");
@@ -151,4 +177,5 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
             tracing::warn!("swap chain: SetColorSpace1(HDR10) failed; presenting SDR");
         }
     }
+    (fmt, cs)
 }
