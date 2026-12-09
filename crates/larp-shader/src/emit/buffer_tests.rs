@@ -475,9 +475,72 @@ mod gpu {
         NullTexture,
     }
 
-    /// The view heap's last slot ([`run`] makes it a null view): where a
-    /// translation that has a null slot reads what is no buffer.
+    /// The null slot that ends the title's slots ([`run`] makes it a null
+    /// texture view), as a host has it: past it come the heap view's slot,
+    /// the loop report's and the null buffer views, which a translation
+    /// that has a null slot reads where a slot holds no buffer.
     const NULL_SLOT: u32 = 15;
+
+    /// The slots of [`run`]'s view heap: the null buffer views past
+    /// [`NULL_SLOT`] fit.
+    const RUN_SLOTS: u32 = 32;
+
+    /// The null buffer view `view` at `at`, as the host makes it
+    /// (`larp_gpu` `descriptor::host::null_buffer_of`): raw in
+    /// R32_TYPELESS, typed in R32 of its channels.
+    fn null_buffer_of(
+        device: &ID3D12Device,
+        view: super::super::NullBuffer,
+        at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) {
+        use super::super::NullChannels;
+        let (format, raw) = match view.channels {
+            NullChannels::Raw => (DXGI_FORMAT_R32_TYPELESS, true),
+            NullChannels::Unsigned => (DXGI_FORMAT_R32_UINT, false),
+            NullChannels::Signed => (DXGI_FORMAT_R32_SINT, false),
+            NullChannels::Float => (DXGI_FORMAT_R32_FLOAT, false),
+        };
+        let elements = if raw { 1 } else { 0 };
+        // SAFETY: plain calls with valid descriptions and a slot of a live heap.
+        unsafe {
+            if view.unordered {
+                let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            NumElements: elements,
+                            Flags: if raw {
+                                D3D12_BUFFER_UAV_FLAG_RAW
+                            } else {
+                                D3D12_BUFFER_UAV_FLAG_NONE
+                            },
+                            ..Default::default()
+                        },
+                    },
+                };
+                device.CreateUnorderedAccessView(None, None, Some(&desc), at);
+            } else {
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            NumElements: elements,
+                            Flags: if raw {
+                                D3D12_BUFFER_SRV_FLAG_RAW
+                            } else {
+                                D3D12_BUFFER_SRV_FLAG_NONE
+                            },
+                            ..Default::default()
+                        },
+                    },
+                };
+                device.CreateShaderResourceView(None, Some(&desc), at);
+            }
+        }
+    }
 
     /// Holds the lock that keeps the translation's null slot
     /// ([`super::super::set_view_title_limit`], a setting of the process)
@@ -587,13 +650,24 @@ mod gpu {
             let list: ID3D12GraphicsCommandList = device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
                 .map_err(|e| e.to_string())?;
-            let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            // (A buffer starts common whatever state it is made in, and is
+            // promoted to unordered access at its first such use.)
+            let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
             let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
             let back = buffer(device, 4 * n.max(1), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: 16,
+                    NumDescriptors: RUN_SLOTS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(|e| e.to_string())?;
+            // (the root signature indexes the sampler heap too: one must be bound)
+            let samplers: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                    NumDescriptors: 1,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     NodeMask: 0,
                 })
@@ -613,7 +687,7 @@ mod gpu {
             let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let cpu = heap.GetCPUDescriptorHandleForHeapStart();
             device.CreateUnorderedAccessView(&target, None, Some(&uav), cpu);
-            for k in 1..16 {
+            for k in 1..RUN_SLOTS as usize {
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + k * step };
                 device.CreateUnorderedAccessView(&target, None, Some(&uav), at);
             }
@@ -624,6 +698,18 @@ mod gpu {
                     ptr: cpu.ptr + NULL_SLOT as usize * step,
                 },
             );
+            if super::super::view_title_limit() == NULL_SLOT {
+                for view in super::super::NULL_BUFFERS {
+                    let slot = super::super::null_buffer_slot(view) as usize;
+                    null_buffer_of(
+                        device,
+                        view,
+                        D3D12_CPU_DESCRIPTOR_HANDLE {
+                            ptr: cpu.ptr + slot * step,
+                        },
+                    );
+                }
+            }
             let strides = buffer(
                 device,
                 1 << 16,
@@ -691,7 +777,7 @@ mod gpu {
                 }
             }
             strides.Unmap(0, None);
-            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pso);
             // Root views after the user data, by slot then kind, as
@@ -716,7 +802,7 @@ mod gpu {
                     }
                     1 => list.SetComputeRootShaderResourceView(param, zero_va),
                     _ => {
-                        let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
                         list.SetComputeRootUnorderedAccessView(param, b.GetGPUVirtualAddress());
                         scratch.push(b);
                     }
@@ -2104,6 +2190,48 @@ mod gpu {
                 );
             }
         }
+    }
+
+    /// Each kind of buffer handle reads a null view of its own kind where
+    /// its slot holds no buffer: a shader resource or unordered one, raw or
+    /// typed with the handle's channels, each in a slot of its own past the
+    /// loop report's. A handle of no buffer has none.
+    #[test]
+    fn each_kind_of_buffer_handle_has_its_own_null_view() {
+        use super::super::{
+            NULL_BUFFERS, NullBuffer, NullChannels, loop_report_slot, null_buffer_slot,
+        };
+        let _null = NullSlot::set(NULL_SLOT);
+        let view = |unordered, channels| {
+            Some(NullBuffer {
+                unordered,
+                channels,
+            })
+        };
+        let handles = [
+            ((11, 0), view(false, NullChannels::Raw)),
+            ((11 | 0x1000, 0), view(true, NullChannels::Raw)),
+            ((10, 0x105), view(false, NullChannels::Unsigned)),
+            ((10, 0x405), view(false, NullChannels::Unsigned)),
+            ((10, 0x409), view(false, NullChannels::Float)),
+            ((10 | 0x1000, 0x105), view(true, NullChannels::Unsigned)),
+            ((10 | 0x1000, 0x104), view(true, NullChannels::Signed)),
+            ((10 | 0x1000, 0x409), view(true, NullChannels::Float)),
+            ((2, 0x409), None),
+        ];
+        for (props, want) in handles {
+            assert_eq!(NullBuffer::for_handle(props), want, "{props:#x?}");
+        }
+        let slots: Vec<u32> = NULL_BUFFERS.iter().map(|&v| null_buffer_slot(v)).collect();
+        let first = loop_report_slot() + 1;
+        assert_eq!(
+            slots,
+            (first..first + NULL_BUFFERS.len() as u32).collect::<Vec<_>>()
+        );
+        assert!(
+            slots.iter().all(|&s| s < RUN_SLOTS),
+            "{slots:?} fit in the test heap"
+        );
     }
 
     /// Buffers that do not come from the view heap (from a table, here)
