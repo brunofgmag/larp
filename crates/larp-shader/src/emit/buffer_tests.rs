@@ -1102,20 +1102,22 @@ mod gpu {
     }
 
     /// Lane `n` of a console wave writes `n + v2` to its dword of group memory under a mask, and
-    /// the next instruction, under the same mask, reads the dword of lane `n ^ 32`, its peer in
-    /// the other half of the wave. The mask holds the lanes below `v1`. `v1` and `v2` are the
-    /// first two root constants. Then every lane leaves in `v0` the number of lanes that did not
-    /// read their peer's `(n ^ 32) + v2`.
-    fn peer_exchange() -> Vec<u32> {
+    /// the next instruction, under the same mask, reads the dword of its peer: the lane that
+    /// `peer` leaves in `v8`, from the lane's own number in `v5`. The mask holds the lanes below
+    /// `v1`. `v1` and `v2` are the first two root constants. Then every lane leaves in `v0` the
+    /// number of lanes that did not read their peer's number plus `v2`.
+    fn peer_exchange(peer: &[u32]) -> Vec<u32> {
         let mut body = Vec::new();
         body.extend([0xD765_0005, 126 | 128 << 9]); // v_mbcnt_lo_u32_b32 v5, exec_lo, 0
         body.extend([0xD766_0005, 127 | 261 << 9]); // v_mbcnt_hi_u32_b32 v5, exec_hi, v5
         let in_mask = 0x7C00_0000 | 0xC1 << 17 | 1 << 9 | vgpr(5) as u32;
         let wrong = 0x7C00_0000 | 0xC5 << 17 | 10 << 9 | vgpr(9) as u32;
         body.extend([
-            0x340C_0A82,              // v_lshlrev_b32 v6, 2, v5
-            0x4A0E_0B02,              // v_add_nc_u32 v7, v2, v5
-            0x3A10_0AA0,              // v_xor_b32 v8, 32, v5
+            0x340C_0A82, // v_lshlrev_b32 v6, 2, v5
+            0x4A0E_0B02, // v_add_nc_u32 v7, v2, v5
+        ]);
+        body.extend_from_slice(peer);
+        body.extend([
             0x4A14_1102,              // v_add_nc_u32 v10, v2, v8
             0x3410_1082,              // v_lshlrev_b32 v8, 2, v8
             in_mask,                  // v_cmp_lt_u32 vcc, v5, v1
@@ -1148,15 +1150,14 @@ mod gpu {
         asked.is_ok() && (o.WaveLaneCountMin..=o.WaveLaneCountMax).contains(&lanes)
     }
 
-    /// [`peer_exchange`] in a group of one console wave, as lane pairs, run with every lane in
-    /// the mask on the devices that run waves of 32. A host thread holds console lanes `n` and
-    /// `n + 32`, and the mask guards the write and the read each on its own, once per lane of
-    /// the pair. Both halves' writes must land before either half reads: a half that read
-    /// before the other half wrote would count 32 lanes. The second dispatch writes other
-    /// values, so a read of what the first one left in group memory counts too.
-    #[test]
-    fn a_masked_group_memory_write_reaches_the_other_half_before_the_next_read() {
-        let body = peer_exchange();
+    /// [`peer_exchange`] with `peer` in a group of one console wave, as lane pairs, run with
+    /// every lane in the mask on the devices that run waves of 32. A host thread holds console
+    /// lanes `n` and `n + 32`, and the mask guards the write and the read each on its own, once
+    /// per lane of the pair. Every write must land before any lane reads, and each lane that
+    /// read too early counts. The second dispatch writes other values, so a read of what the
+    /// first one left in group memory counts too.
+    fn exchange_on_waves_of_32(peer: &[u32]) {
+        let body = peer_exchange(peer);
         let native = cs_native(&body, false, [64, 1, 1], true, None, 256);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let (paired, wave) =
@@ -1191,6 +1192,24 @@ mod gpu {
                 "{label}: lanes that did not read their peer's write"
             );
         }
+    }
+
+    /// The peer is lane `n ^ 32`, in the other half of the wave. It runs on the same host thread
+    /// as lane `n`, so the pair's two writes must both land before either of its reads.
+    #[test]
+    fn a_masked_group_memory_write_reaches_the_other_half_before_the_next_read() {
+        exchange_on_waves_of_32(&[0x3A10_0AA0]); // v_xor_b32 v8, 32, v5
+    }
+
+    /// The peer is lane `(n + 1) & 63`, which always runs on another host thread. The paired form
+    /// has no barrier between the write and the read, as the console has none in a group of one
+    /// wave, so the other thread's write must reach group memory while the host wave runs as one.
+    #[test]
+    fn a_masked_group_memory_write_reaches_a_lane_on_another_host_thread_before_the_next_read() {
+        exchange_on_waves_of_32(&[
+            0x4A10_0A81, // v_add_nc_u32 v8, 1, v5
+            0x3610_10BF, // v_and_b32 v8, 63, v8
+        ]);
     }
 
     /// A console mesh program of one wave of 32 lanes with a raw buffer view in its table (user
