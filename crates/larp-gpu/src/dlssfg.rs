@@ -82,6 +82,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -93,6 +94,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject};
 use windows::core::Interface;
 
 use crate::dlss::{Map, Params, init_result_text, result_text, succeeded};
@@ -1232,6 +1234,8 @@ struct Presenting {
     fence: ID3D12Fence,
     /// The value last signalled behind a list of ours.
     sent: u64,
+    /// Auto-reset Win32 event signalled when `fence` reaches `sent`.
+    event: HANDLE,
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
@@ -1260,6 +1264,9 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
+    /// Every picture [`Self::show`] presents, from the title's present (the first generated
+    /// one, and the title's own when generation fails) and from [`pacer`] (the rest).
+    meter: ShownMeter,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1275,15 +1282,52 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 /// Told when [`Presenting::waiting`] gains a picture.
 static WAITING: Condvar = Condvar::new();
 
+/// Auto-reset Win32 event handle stored as `usize`, signalled when a new present arrives
+/// so [`pacer`] wakes immediately from fence-event waits too.
+fn pacer_wake_event() -> Option<HANDLE> {
+    static WAKE: OnceLock<Option<usize>> = OnceLock::new();
+    (*WAKE.get_or_init(|| {
+        // SAFETY: plain auto-reset event creation.
+        unsafe { CreateEventW(None, false, false, None) }
+            .ok()
+            .map(|h| h.0 as usize)
+    }))
+    .map(|raw| HANDLE(raw as *mut c_void))
+}
+
+fn wake_pacer() {
+    if let Some(wake) = pacer_wake_event() {
+        // SAFETY: live Win32 event handle created by `pacer_wake_event`.
+        unsafe {
+            let _ = SetEvent(wake);
+        }
+    }
+    WAITING.notify_one();
+}
+
+impl Drop for Presenting {
+    fn drop(&mut self) {
+        if !self.event.is_invalid() {
+            // SAFETY: `self.event` is owned by `Presenting` and unused after drop.
+            unsafe {
+                let _ = CloseHandle(self.event);
+            }
+        }
+    }
+}
+
 impl Presenting {
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        // SAFETY: plain auto-reset event creation.
+        let event = unsafe { CreateEventW(None, false, false, None) }.ok()?;
         Some(Presenting {
             swap_chain: swap_chain.clone(),
             window,
             fence,
             sent: 0,
+            event,
             lists: Vec::new(),
             pictures: None,
             feature: None,
@@ -1297,6 +1341,7 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            meter: ShownMeter::new(),
         })
     }
 
@@ -1453,6 +1498,11 @@ impl Presenting {
         }
         if ran {
             self.present();
+            // The first generated picture is counted when the card has made it
+            // (`ShownMeter::anchored`), where the pacer waits for that.
+            if !(shown == Shown::Generated(0) && pace_from_made()) {
+                self.meter.shown(shown, 0, Instant::now());
+            }
         }
     }
 
@@ -1484,6 +1534,16 @@ impl Presenting {
     /// Waits until every list of ours has run (bounded: a removed device
     /// never signals).
     fn wait(&self) {
+        // SAFETY: our fence.
+        if unsafe { self.fence.GetCompletedValue() } >= self.sent {
+            return;
+        }
+        // SAFETY: our fence and event; wait at most 2 seconds.
+        if !self.event.is_invalid() && unsafe { self.fence.SetEventOnCompletion(self.sent, self.event) }.is_ok() {
+            // SAFETY: live event handle with finite timeout.
+            unsafe { WaitForSingleObject(self.event, 2000) };
+            return;
+        }
         let until = Instant::now() + Duration::from_secs(2);
         // SAFETY: our fence.
         while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
@@ -2350,7 +2410,7 @@ pub(crate) fn present(
     }
     p.waiting.push_back((now + step * each, Shown::Kept));
     drop(presenting);
-    WAITING.notify_one();
+    wake_pacer();
     true
 }
 
@@ -2375,6 +2435,18 @@ fn pace_from_made() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
 }
 
+/// Whole-millisecond timeout for the event-driven pacer wait, capped at 250 ms.
+/// Returns `None` for sub-millisecond remainders (< 1 ms) so we never force a
+/// >= 1 ms blocking kernel wait that overshoots the quarter-frame deadline.
+fn pacer_wait_ms(remaining: Duration) -> Option<u32> {
+    let ms = remaining.as_millis();
+    if ms == 0 {
+        None
+    } else {
+        Some(ms.min(250) as u32)
+    }
+}
+
 /// Clamps a measured title frame step before smoothing into `Presenting::interval`.
 fn clamp_step(step: Duration) -> Duration {
     step.clamp(Duration::from_millis(4), Duration::from_millis(160))
@@ -2392,10 +2464,181 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
     slot.saturating_sub(margin)
 }
 
+/// What frame generation showed ([`Presenting::show`]), for a line every 5 s (release builds
+/// too): how even the pictures reach the screen with frame generation on, which the title's
+/// present times (the host's line) do not say. Kept in [`Presenting`], under the lock both
+/// showing paths already hold: no lock of its own.
+struct ShownMeter {
+    since: Instant,
+    last: Option<Instant>,
+    /// Microseconds from the picture shown before, ending on a generated picture / on the
+    /// title's own. Kept apart: short steps into one kind and long into the other are the
+    /// uneven pacing players see (#1479, #607), which one list of all steps hides.
+    into_generated: Vec<u32>,
+    into_kept: Vec<u32>,
+    skipped: u64,
+    /// Microseconds from the title's present until the card had made the first generated
+    /// picture ([`pacer`]'s anchor), and how many waits for it ended at the cap instead.
+    made_after: Vec<u32>,
+    capped: u32,
+}
+
+impl ShownMeter {
+    const EVERY: Duration = Duration::from_secs(5);
+
+    fn new() -> Self {
+        ShownMeter {
+            since: Instant::now(),
+            last: None,
+            into_generated: Vec::new(),
+            into_kept: Vec::new(),
+            skipped: 0,
+            made_after: Vec::new(),
+            capped: 0,
+        }
+    }
+
+    /// [`pacer`]'s wait for the first generated picture, from the title's present at `since`,
+    /// ended after `took`: made, or at the cap. That picture's Present call was made at the
+    /// title's present, but it can reach the screen only once made: it is counted as shown
+    /// then (at the cap, when the wait gave up), not at its call. Taken at its call instead,
+    /// it looks shown right after the title's picture before it, and the title's picture
+    /// long after it, however evenly the screen shows them.
+    fn anchored(&mut self, made: bool, since: Instant, took: Duration) {
+        if made {
+            self.made_after.push(took.as_micros().min(u128::from(u32::MAX)) as u32);
+        } else {
+            self.capped += 1;
+        }
+        self.shown(Shown::Generated(0), 0, since + took);
+    }
+
+    /// One picture shown at `now`, after `skipped` that were late and left out.
+    fn shown(&mut self, shown: Shown, skipped: u64, now: Instant) {
+        self.skipped += skipped;
+        if let Some(before) = self.last.replace(now) {
+            // A made time can fall before a late picture counted at its call: no panic, 0.
+            let us = now.saturating_duration_since(before).as_micros().min(u128::from(u32::MAX)) as u32;
+            match shown {
+                Shown::Generated(_) => self.into_generated.push(us),
+                Shown::Kept => self.into_kept.push(us),
+            }
+        }
+        if now.duration_since(self.since) >= Self::EVERY {
+            if let Some(line) = self.summary(now.duration_since(self.since)) {
+                tracing::info!("{line}");
+            }
+            self.since = now;
+            self.into_generated.clear();
+            self.into_kept.clear();
+            self.skipped = 0;
+            self.made_after.clear();
+            self.capped = 0;
+        }
+    }
+
+    /// The line for what was counted over `over`; none when nothing generated was shown.
+    fn summary(&mut self, over: Duration) -> Option<String> {
+        if self.into_generated.is_empty() {
+            return None;
+        }
+        let (g, k) = (self.into_generated.len(), self.into_kept.len());
+        let shown = (g + k) as f64 / over.as_secs_f64().max(1e-3);
+        let gen_median = percentile(&mut self.into_generated, 0.5);
+        let kept_median = percentile(&mut self.into_kept, 0.5);
+        let mut all: Vec<u32> = self.into_generated.iter().chain(&self.into_kept).copied().collect();
+        let (median, p95, p99, longest) =
+            (percentile(&mut all, 0.5), percentile(&mut all, 0.95), percentile(&mut all, 0.99), percentile(&mut all, 1.0));
+        let waits = self.made_after.len() as u32 + self.capped;
+        let made = if waits == 0 {
+            String::new()
+        } else {
+            format!(
+                "; the first generated picture made {:.1} ms after the title's present (median), {} of {waits} waits for it \
+                 ended at the cap",
+                percentile(&mut self.made_after, 0.5),
+                self.capped
+            )
+        };
+        Some(format!(
+            "frame generation shown: {shown:.1} pictures/s ({g} generated, {k} the title's, {} late and left out); \
+             between shown pictures median {median:.1} ms, 95th percentile {p95:.1}, 99th {p99:.1}, longest {longest:.1}; \
+             median into a generated one {gen_median:.1} ms, into the title's {kept_median:.1} ms{made}",
+            self.skipped
+        ))
+    }
+}
+
+/// The `share` (0..=1) percentile of `v` in ms, in O(n) (`select_nth_unstable`, no sort);
+/// reorders `v`. 0 for none.
+fn percentile(v: &mut [u32], share: f64) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let at = ((v.len() - 1) as f64 * share.clamp(0.0, 1.0)).round() as usize;
+    f64::from(*v.select_nth_unstable(at).1) / 1e3
+}
+
+#[cfg(test)]
+#[test]
+fn shown_meter_tells_uneven_pacing_from_even() {
+    let t = Instant::now();
+    let ms = |n: u64| Duration::from_millis(n);
+    // Even 2x at 40 fps shown: 12.5 ms each way.
+    let mut even = ShownMeter::new();
+    even.since = t;
+    let mut at = t;
+    for i in 0..40 {
+        at += Duration::from_micros(12_500);
+        even.shown(if i % 2 == 0 { Shown::Generated(0) } else { Shown::Kept }, 0, at);
+    }
+    let line = even.summary(ms(500)).unwrap();
+    assert!(line.contains("median into a generated one 12.5 ms, into the title's 12.5 ms"), "{line}");
+    // The #1479 pattern: the generated picture 2 ms after the title's, then 23 ms to the next.
+    let mut uneven = ShownMeter::new();
+    uneven.since = t;
+    let mut at = t;
+    for _ in 0..20 {
+        at += ms(23);
+        uneven.shown(Shown::Kept, 0, at);
+        at += ms(2);
+        uneven.shown(Shown::Generated(0), 0, at);
+    }
+    let line = uneven.summary(ms(500)).unwrap();
+    assert!(line.contains("median into a generated one 2.0 ms, into the title's 23.0 ms"), "{line}");
+    // What this machine showed (FSR 2x, title frames 30 ms apart): the generated picture's
+    // Present call right at the title's present, 1 ms after the title's picture before it, but
+    // made 14 ms later. Counted when made, the steps are 15 and 15 ms, not 1 and 29.
+    let mut made = ShownMeter::new();
+    made.since = t;
+    let mut present = t;
+    for _ in 0..20 {
+        made.anchored(true, present, ms(14));
+        made.shown(Shown::Kept, 0, present + ms(29));
+        present += ms(30);
+    }
+    let line = made.summary(ms(600)).unwrap();
+    assert!(line.contains("median into a generated one 15.0 ms, into the title's 15.0 ms"), "{line}");
+    assert!(line.contains("made 14.0 ms after the title's present (median), 0 of 20 waits"), "{line}");
+    // Nothing generated: no line.
+    let mut off = ShownMeter::new();
+    off.shown(Shown::Kept, 0, t + ms(16));
+    off.shown(Shown::Kept, 0, t + ms(33));
+    assert!(off.summary(ms(33)).is_none());
+    // Percentiles without sorting.
+    let mut v = vec![5000, 1000, 3000, 2000, 4000];
+    assert_eq!(percentile(&mut v, 0.0), 1.0);
+    assert_eq!(percentile(&mut v, 0.5), 3.0);
+    assert_eq!(percentile(&mut v, 1.0), 5.0);
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
+    // SAFETY: per-thread auto-reset event for fence completion waits.
+    let fence_event = unsafe { CreateEventW(None, false, false, None) }.ok();
+    let wake_event = pacer_wake_event();
     let mut presenting = held(&PRESENTING);
     loop {
         if let Some(p) = presenting.as_mut() {
@@ -2403,11 +2646,11 @@ fn pacer() {
         }
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so that
-        // each follows the one before by a whole step. Looked at every half
-        // millisecond; waited for and shifted by at most `anchor_wait_cap`
+        // each follows the one before by a whole step. Waits via GPU fence
+        // completion event (falling back to 500 us wait only if unavailable);
+        // waited for and shifted by at most `anchor_wait_cap`
         // (`interval / (each + 1) - margin`), so the title's own picture
-        // (`Kept`, queued at `interval * each / (each + 1)`) always stays
-        // strictly ahead of its next present across 2x, 3x, and 4x.
+        // stays strictly ahead of its next present across 2x, 3x, and 4x.
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
@@ -2418,13 +2661,53 @@ fn pacer() {
             let most = anchor_wait_cap(p.interval, each);
             if made || took >= most {
                 p.anchor = None;
+                p.meter.anchored(made, since, took);
                 let shift = took.min(most);
                 for (at, _) in p.waiting.iter_mut() {
                     *at += shift;
                 }
+            } else if let (Some(fe), Some(we)) = (fence_event, wake_event) {
+                let remaining = most - took;
+                let fence = p.fence.clone();
+                if let Some(wait_ms) = pacer_wait_ms(remaining) {
+                    // SAFETY: live fence and event handles; reset any stale signal and drop lock before blocking.
+                    let armed = unsafe {
+                        let _ = ResetEvent(fe);
+                        fence.SetEventOnCompletion(value, fe)
+                    }
+                    .is_ok();
+                    if armed {
+                        drop(presenting);
+                        let handles = [fe, we];
+                        // SAFETY: valid event handles with finite wait.
+                        unsafe { WaitForMultipleObjects(&handles, false, wait_ms) };
+                        presenting = held(&PRESENTING);
+                        continue;
+                    }
+                    presenting = WAITING
+                        .wait_timeout(presenting, remaining.min(Duration::from_micros(500)))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                    continue;
+                }
+                // Sub-millisecond remainder (< 1 ms): avoid forcing a >= 1 ms blocking wait
+                // past `most`; poll with a zero-timeout wake check + bounded cooperative yield.
+                let deadline = since + most;
+                drop(presenting);
+                while Instant::now() < deadline {
+                    // SAFETY: our fence and live wake event handle; 0 ms timeout never blocks.
+                    if unsafe { fence.GetCompletedValue() } >= value
+                        || unsafe { WaitForSingleObject(we, 0) } == WAIT_OBJECT_0
+                    {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                presenting = held(&PRESENTING);
+                continue;
             } else {
                 presenting = WAITING
-                    .wait_timeout(presenting, Duration::from_micros(500))
+                    .wait_timeout(presenting, (most - took).min(Duration::from_micros(500)))
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
                 continue;
@@ -2443,6 +2726,7 @@ fn pacer() {
                     {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+                        p.meter.skipped += skipped;
                         p.show(host, shown);
                     }
                     presenting
@@ -2680,6 +2964,21 @@ impl ForStreamline {
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
             min_relative_linear_depth_object_separation: 40.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod pacer_wait_tests {
+    use super::*;
+
+    #[test]
+    fn sub_ms_remainder_does_not_round_up_to_one_ms() {
+        assert_eq!(pacer_wait_ms(Duration::ZERO), None);
+        assert_eq!(pacer_wait_ms(Duration::from_micros(1)), None);
+        assert_eq!(pacer_wait_ms(Duration::from_micros(999)), None);
+        assert_eq!(pacer_wait_ms(Duration::from_millis(1)), Some(1));
+        assert_eq!(pacer_wait_ms(Duration::from_micros(15_900)), Some(15));
+        assert_eq!(pacer_wait_ms(Duration::from_millis(500)), Some(250));
     }
 }
 

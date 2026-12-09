@@ -61,6 +61,7 @@ mod fsrfg;
 mod mvfg;
 pub mod capture;
 pub mod console;
+pub mod antilag;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
@@ -212,5 +213,15 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
+
+#[cfg(windows)]
+pub fn host_is_uma() -> bool {
+    host::is_uma_if_ready()
+}
+
+#[cfg(not(windows))]
+pub fn host_is_uma() -> bool {
+    false
+}
 
 pub mod hud_layout;

@@ -303,6 +303,7 @@ pub(crate) fn share_pool() -> bool {
     }
     match BY_BUDGET.get() {
         Some(&share) => share,
+        None if crate::host::is_uma_if_ready() => *BY_BUDGET.get_or_init(|| true),
         None => figures().is_some_and(|f| {
             *BY_BUDGET.get_or_init(|| {
                 let threshold = share_under(crate::host::on_wine());
