@@ -2516,8 +2516,10 @@ mod gpu {
 
     /// Buffers that do not come from the view heap (from a table, here)
     /// translate as they did before the check of a heap slot, with a null
-    /// slot or without: no check, and the very DXIL (pinned from the
-    /// translation as it was at v1.2.0, aaa8e28).
+    /// slot or without: no check, and the very DXIL. The hashes are those of
+    /// v1.2.0 (aaa8e28) after the module passes of #1509: it drops the clamp
+    /// of an offset whose bound already keeps it below the clamp, and it
+    /// merges contiguous loads.
     #[test]
     fn buffers_not_picked_from_the_heap_translate_as_before() {
         // (a null slot moves the slot a table's constants are read through,
@@ -2526,17 +2528,17 @@ mod gpu {
             (
                 0,
                 [
-                    ("load", 0x9925_1c2b_8f23_d6ac),
-                    ("atomic", 0x59a3_8ce7_07c3_ff09),
-                    ("tbuffer format load", 0x414c_0c3d_f72f_bccb),
+                    ("load", 0xaa6f_ea57_bf92_6e18),
+                    ("atomic", 0xf3c1_6cee_2d7d_a82f),
+                    ("tbuffer format load", 0x549d_0ad4_dee5_665a),
                 ],
             ),
             (
                 NULL_SLOT,
                 [
-                    ("load", 0xf1ff_2bd5_868d_3c72),
-                    ("atomic", 0x9105_ea5e_3484_d145),
-                    ("tbuffer format load", 0x19c4_c54b_9ac8_481c),
+                    ("load", 0xb7c0_65eb_72e0_0c60),
+                    ("atomic", 0xca6b_a76a_1018_5262),
+                    ("tbuffer format load", 0x149a_bfd2_eb2c_41a7),
                 ],
             ),
         ];
