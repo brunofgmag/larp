@@ -700,8 +700,8 @@ mod tests {
 #[cfg(test)]
 mod title_piece_tests {
     use super::{
-        Allocator, BLOCK, larp_d3d12ma_blocks, larp_d3d12ma_bytes, larp_d3d12ma_create, piece_for, plain_desc,
-        title_textures_flag,
+        Allocator, BLOCK, larp_d3d12ma_blocks, larp_d3d12ma_bytes, larp_d3d12ma_create, larp_d3d12ma_keep_empty,
+        piece_for, plain_desc, title_textures_flag,
     };
 
     #[test]
@@ -719,14 +719,14 @@ mod title_piece_tests {
     /// texture placed in a piece gives the piece back when the host destroys
     /// it, while its heap stays as long as another texture has a piece of it
     /// (so a late read lands in mapped memory); the next texture takes the
-    /// freed space with no new heap; once every texture is gone the heaps go
-    /// back by the allocator's own rule (at most one empty heap a pool),
-    /// nothing held past it; and a piece no texture took goes back. With the
+    /// freed space with no new heap; once every texture is gone the empty
+    /// heaps stay until the layer's ceiling gives them back (`keep_empty`),
+    /// and none is held past it; and a piece no texture took goes back. With the
     /// debug layer, where there is one: no warning or error, and the device
     /// stays.
     #[test]
     #[ignore = "requires a D3D12 device"]
-    fn title_pieces_are_taken_again_and_their_heaps_go_back_by_the_allocators_rule() {
+    fn title_pieces_are_taken_again_and_their_empty_heaps_go_back_under_the_ceiling() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_BARRIER_LAYOUT_COMMON, D3D12_INFO_QUEUE_FILTER, D3D12_INFO_QUEUE_FILTER_DESC,
@@ -744,7 +744,7 @@ mod title_piece_tests {
         // (descriptor::host's test): a process of its own.
         const CHILD: &str = "LARP_TEST_DEBUG_LAYER_CHILD";
         const NAME: &str =
-            "texheap::tests::title_pieces_are_taken_again_and_their_heaps_go_back_by_the_allocators_rule";
+            "texheap::title_piece_tests::title_pieces_are_taken_again_and_their_empty_heaps_go_back_under_the_ceiling";
         if std::env::var_os(CHILD).is_none() {
             let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
                 .args(["--exact", NAME, "--ignored", "--test-threads=1", "--nocapture"])
@@ -873,14 +873,18 @@ mod title_piece_tests {
             drop(piece);
             assert_eq!(taken(), held, "a piece no texture took went back");
 
-            // Several heaps' worth, then every texture gone: the heaps go
-            // back by the allocator's rule, at most one empty heap kept.
+            // Several heaps' worth, then every texture gone: the pools give
+            // no empty heap back on their own, and a ceiling of one heap
+            // leaves one.
             let many: Vec<_> = (0..2 * (BLOCK / size) + 1).map(|_| place()).collect();
-            assert!(heaps() >= 2, "{} heaps for {} textures", heaps(), many.len() + 2);
+            let placed = heaps();
+            assert!(placed >= 2, "{} heaps for {} textures", placed, many.len() + 2);
             quiet("several heaps of textures placed");
             drop((b, c, many));
             assert_eq!(taken(), 0, "every piece went back");
-            assert!(heaps() <= 1, "{} empty heaps kept: none is held past the allocator's rule", heaps());
+            assert_eq!(heaps(), placed, "the empty heaps stay until the ceiling gives them back");
+            larp_d3d12ma_keep_empty(raw, BLOCK);
+            assert_eq!(heaps(), 1, "a ceiling of one heap keeps one");
             quiet("every texture released");
         }
     }
