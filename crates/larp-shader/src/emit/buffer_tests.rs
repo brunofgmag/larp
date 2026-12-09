@@ -478,9 +478,72 @@ mod gpu {
         NullTexture,
     }
 
-    /// The view heap's last slot ([`run`] makes it a null view): where a
-    /// translation that has a null slot reads what is no buffer.
+    /// The null slot that ends the title's slots ([`run`] makes it a null
+    /// texture view), as a host has it: past it come the heap view's slot,
+    /// the loop report's and the null buffer views, which a translation
+    /// that has a null slot reads where a slot holds no buffer.
     const NULL_SLOT: u32 = 15;
+
+    /// The slots of [`run`]'s view heap: the null buffer views past
+    /// [`NULL_SLOT`] fit.
+    const RUN_SLOTS: u32 = 32;
+
+    /// The null buffer view `view` at `at`, as the host makes it
+    /// (`larp_gpu` `descriptor::host::null_buffer_of`): raw in
+    /// R32_TYPELESS, typed in R32 of its channels.
+    fn null_buffer_of(
+        device: &ID3D12Device,
+        view: super::super::NullBuffer,
+        at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) {
+        use super::super::NullChannels;
+        let (format, raw) = match view.channels {
+            NullChannels::Raw => (DXGI_FORMAT_R32_TYPELESS, true),
+            NullChannels::Unsigned => (DXGI_FORMAT_R32_UINT, false),
+            NullChannels::Signed => (DXGI_FORMAT_R32_SINT, false),
+            NullChannels::Float => (DXGI_FORMAT_R32_FLOAT, false),
+        };
+        let elements = if raw { 1 } else { 0 };
+        // SAFETY: plain calls with valid descriptions and a slot of a live heap.
+        unsafe {
+            if view.unordered {
+                let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            NumElements: elements,
+                            Flags: if raw {
+                                D3D12_BUFFER_UAV_FLAG_RAW
+                            } else {
+                                D3D12_BUFFER_UAV_FLAG_NONE
+                            },
+                            ..Default::default()
+                        },
+                    },
+                };
+                device.CreateUnorderedAccessView(None, None, Some(&desc), at);
+            } else {
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            NumElements: elements,
+                            Flags: if raw {
+                                D3D12_BUFFER_SRV_FLAG_RAW
+                            } else {
+                                D3D12_BUFFER_SRV_FLAG_NONE
+                            },
+                            ..Default::default()
+                        },
+                    },
+                };
+                device.CreateShaderResourceView(None, Some(&desc), at);
+            }
+        }
+    }
 
     /// Holds the lock that keeps the translation's null slot
     /// ([`super::super::set_view_title_limit`], a setting of the process)
@@ -565,13 +628,24 @@ mod gpu {
             let list: ID3D12GraphicsCommandList = device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
                 .map_err(|e| e.to_string())?;
-            let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            // (A buffer starts common whatever state it is made in, and is
+            // promoted to unordered access at its first such use.)
+            let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
             let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
             let back = buffer(device, 4 * n.max(1), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: 16,
+                    NumDescriptors: RUN_SLOTS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(|e| e.to_string())?;
+            // (the root signature indexes the sampler heap too: one must be bound)
+            let samplers: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                    NumDescriptors: 1,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     NodeMask: 0,
                 })
@@ -591,12 +665,35 @@ mod gpu {
             let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let cpu = heap.GetCPUDescriptorHandleForHeapStart();
             device.CreateUnorderedAccessView(&target, None, Some(&uav), cpu);
-            for k in 1..16 {
+            for k in 1..RUN_SLOTS as usize {
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + k * step };
                 device.CreateUnorderedAccessView(&target, None, Some(&uav), at);
             }
-            texture_view(device, None, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + NULL_SLOT as usize * step });
-            let strides = buffer(device, 1 << 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            texture_view(
+                device,
+                None,
+                D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: cpu.ptr + NULL_SLOT as usize * step,
+                },
+            );
+            if super::super::view_title_limit() == NULL_SLOT {
+                for view in super::super::NULL_BUFFERS {
+                    let slot = super::super::null_buffer_slot(view) as usize;
+                    null_buffer_of(
+                        device,
+                        view,
+                        D3D12_CPU_DESCRIPTOR_HANDLE {
+                            ptr: cpu.ptr + slot * step,
+                        },
+                    );
+                }
+            }
+            let strides = buffer(
+                device,
+                1 << 16,
+                D3D12_HEAP_TYPE_UPLOAD,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
             let mut p = std::ptr::null_mut();
             strides.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::write_bytes(p.cast::<u8>(), 0, 1 << 16);
@@ -654,7 +751,7 @@ mod gpu {
                 }
             }
             strides.Unmap(0, None);
-            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pso);
             // Root views after the user data, by slot then kind, as
@@ -679,7 +776,7 @@ mod gpu {
                     }
                     1 => list.SetComputeRootShaderResourceView(param, zero_va),
                     _ => {
-                        let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
                         list.SetComputeRootUnorderedAccessView(param, b.GetGPUVirtualAddress());
                         scratch.push(b);
                     }
@@ -1979,202 +2076,6 @@ mod gpu {
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
     }
-    /// FNV-1a over `bytes`: the DXIL of a translation, as a number to pin.
-    fn fnv(bytes: &[u8]) -> u64 {
-        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
-    }
-
-    /// `s_load_dwordx4 s[12:15]` of the descriptor at byte `s3` of the
-    /// view heap (`s7`, its address's high half, 0), then `access`.
-    fn heap_program(access: &[u32]) -> Vec<u32> {
-        let mut body = vec![s_mov_b32(7, 0x80)];
-        body.extend(s_load_dwordx4_at(12, 6, 3));
-        body.extend_from_slice(access);
-        body
-    }
-
-    /// Programs whose one buffer access goes through the descriptor the
-    /// view heap gives in `s[12:15]` ([`heap_program`]): a raw load, a raw
-    /// load by element, a byte load, a store, an atomic, a format load by
-    /// each kind of instruction.
-    fn heap_access_programs() -> Vec<(&'static str, Vec<u32>)> {
-        let accesses: [(&str, Vec<u32>); 7] = [
-            ("load", mubuf(0x0C, 0, 0, 12, false, 4).to_vec()),
-            ("load by element", mubuf(0x0C, 0, 5, 12, true, 0).to_vec()),
-            ("byte load", mubuf(0x08, 0, 0, 12, false, 0).to_vec()),
-            ("store", buffer_store_dword(1, 12, 64).to_vec()),
-            ("atomic", buffer_atomic(0x32, 0, 5, 12, true, true).to_vec()),
-            ("tbuffer format load", mtbuf(0, 0, 12, 1).to_vec()),
-            ("buffer format load", mubuf(0x00, 0, 5, 12, true, 0).to_vec()),
-        ];
-        accesses.into_iter().map(|(name, access)| (name, heap_program(&access))).collect()
-    }
-
-    /// The handles of a translation of `body` made with the check of a
-    /// slot ([`lower::Lowered::checked_heap_handles`]).
-    fn checked_handles(body: &[u32], heap: bool) -> u32 {
-        let mut checked = 0;
-        build_cs_with_table_entry(body, heap, None, |l| checked = l.checked_heap_handles);
-        checked
-    }
-
-    /// Where a program picks its buffer from the view heap and the host has
-    /// a null slot (the title limit), the handle of every access is the
-    /// descriptor's slot where the host's table of strides says it is a
-    /// buffer view and the null slot where it says 0: one check for the
-    /// handle of each access, three for the atomic (its raw handle and its
-    /// two typed ones). Without a null slot there is nothing to read
-    /// instead, and nothing is checked.
-    #[test]
-    fn heap_picked_buffer_accesses_check_their_slot_against_the_stride() {
-        let want = [
-            ("load", 1),
-            ("load by element", 1),
-            ("byte load", 1),
-            ("store", 1),
-            ("atomic", 3),
-            ("tbuffer format load", 1),
-            ("buffer format load", 1),
-        ];
-        for (null, scale) in [(NULL_SLOT, 1), (0, 0)] {
-            let _null = NullSlot::set(null);
-            for ((name, body), (named, checks)) in heap_access_programs().into_iter().zip(want) {
-                assert_eq!(name, named);
-                assert_eq!(checked_handles(&body, true), checks * scale, "{name}, null slot {null}");
-            }
-        }
-    }
-
-    /// Buffers that do not come from the view heap (from a table, here)
-    /// translate as they did before the check of a heap slot, with a null
-    /// slot or without: no check, and the very DXIL (pinned from the
-    /// translation as it was at v1.2.0, aaa8e28).
-    #[test]
-    fn buffers_not_picked_from_the_heap_translate_as_before() {
-        // (a null slot moves the slot a table's constants are read through,
-        // so the DXIL is not the same with one and without)
-        let want: [(u32, [(&str, u64); 3]); 2] = [
-            (
-                0,
-                [
-                    ("load", 0x9925_1c2b_8f23_d6ac),
-                    ("atomic", 0x59a3_8ce7_07c3_ff09),
-                    ("tbuffer format load", 0x414c_0c3d_f72f_bccb),
-                ],
-            ),
-            (
-                NULL_SLOT,
-                [
-                    ("load", 0xf1ff_2bd5_868d_3c72),
-                    ("atomic", 0x9105_ea5e_3484_d145),
-                    ("tbuffer format load", 0x19c4_c54b_9ac8_481c),
-                ],
-            ),
-        ];
-        let setup = [s_mov_b32(7, 0x80), vop1(0x001, 5, 129), vop1(0x001, 0, 135), vop1(0x001, 1, 131)];
-        let with = |access: [u32; 2]| [setup.as_slice(), access.as_slice()].concat();
-        let programs = [
-            ("load", with(mubuf(0x0C, 0, 0, 8, false, 4))),
-            ("atomic", with(buffer_atomic(0x32, 0, 5, 8, false, true))),
-            ("tbuffer format load", [buffer_store_dword(1, 8, 0), mtbuf(0, 0, 8, 1)].concat()),
-        ];
-        for (null, hashes) in want {
-            let _null = NullSlot::set(null);
-            for ((name, body), (named, hash)) in programs.iter().zip(hashes) {
-                assert_eq!(*name, named);
-                let mut checked = 0;
-                let shader = build_cs_with_table_entry(body, false, None, |l| checked = l.checked_heap_handles);
-                assert_eq!(checked, 0, "{name}, null slot {null}");
-                assert_eq!(fnv(&shader.dxil), hash, "{name}, null slot {null}: the DXIL is not the base's");
-            }
-        }
-    }
-    /// A raw access through a view-heap slot whose entry in the host's
-    /// table of strides is 0 (a texture, a texture with no resource) has no
-    /// buffer behind it: a load gives 0, and a store and an atomic change
-    /// nothing, where read as a buffer the slot's descriptor bits are a
-    /// buffer address no allocation owns, which has removed the device.
-    /// Through a slot that holds a buffer view the access runs as it always
-    /// did (`want` of the control). On the hardware adapter and WARP; with
-    /// `LARP_TEST_GBV` (the debug layer and GPU-based validation) the
-    /// hardware backend must run and the debug layer must report no
-    /// corruption, error or warning.
-    #[test]
-    fn a_heap_slot_that_holds_no_buffer_view_reads_zero_and_takes_no_store() {
-        let gbv = std::env::var_os("LARP_TEST_GBV").is_some();
-        let _null = NullSlot::set(NULL_SLOT);
-        let held = |slot, stride, held| Typed { slot, format: DXGI_FORMAT_R32_TYPELESS, stride, read: None, held };
-        let readback = mubuf(0x0C, 0, 0, 8, false, 64);
-        let programs: [(&str, Vec<u32>, Typed, u32); 3] = [
-            (
-                "load",
-                heap_program(&mubuf(0x0C, 0, 0, 12, false, 0)),
-                held(1, 1, Held::RawSrv([0xC0FF_EE01, 0])),
-                0xC0FF_EE01,
-            ),
-            (
-                "store",
-                heap_program(&[buffer_store_dword(1, 12, 64), readback].concat()),
-                held(1, 1, Held::RawUav),
-                0xDEAD_BEEF,
-            ),
-            (
-                "atomic",
-                heap_program(&[&[vop1(0x001, 5, 192)][..], &buffer_atomic(0x32, 1, 5, 12, true, false), &readback].concat()),
-                held(1, 1, Held::RawUav),
-                0xDEAD_BEEF,
-            ),
-        ];
-        let mut wrong = Vec::new();
-        let mut ran = Vec::new();
-        let mut skipped = Vec::new();
-        for (backend, warp) in [("hardware", false), ("WARP", true)] {
-            let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let host = match checked_device(warp) {
-                Ok(host) => host,
-                Err(e) => {
-                    eprintln!("{backend}: no device: {e}");
-                    skipped.push(format!("{backend}: no device: {e}"));
-                    continue;
-                }
-            };
-            clear_debug_messages(&host);
-            for (name, body, control, want) in &programs {
-                let shader = build_cs(body, true);
-                let slots = [
-                    ("a buffer view", *control, *want),
-                    ("a texture", held(2, 0, Held::Texture), 0),
-                    ("a texture with no resource", held(3, 0, Held::NullTexture), 0),
-                ];
-                for (what, slot, want) in slots {
-                    let case = [0xDEAD_BEEF, 0, 0, 32 * slot.slot];
-                    match run(&host, &shader, &[case], Some(slot)) {
-                        Ok(got) if got == [want] => {}
-                        Ok(got) => wrong.push(format!("{backend}: {name} through {what}: {:#010x}, want {want:#010x}", got[0])),
-                        Err(e) => panic!("{backend}: {name} through {what}: {e}"),
-                    }
-                }
-            }
-            let messages = match debug_messages(&host) {
-                Ok(messages) => messages,
-                Err(e) if gbv => panic!("{backend}: LARP_TEST_GBV: {e}"),
-                Err(_) => Vec::new(),
-            };
-            for (severity, m) in messages {
-                eprintln!("{backend} debug layer ({severity}): {m}");
-                if gbv && severity <= 2 {
-                    wrong.push(format!("{backend}: debug layer message of severity {severity}: {m}"));
-                }
-            }
-            ran.push(backend);
-        }
-        if gbv {
-            assert!(ran.contains(&"hardware"), "LARP_TEST_GBV: the hardware backend did not run ({})", skipped.join("; "));
-        }
-        assert!(!ran.is_empty(), "no SM 6.6 device ({})", skipped.join("; "));
-        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    }
-
     #[test]
     fn scoped_reachability_witness() {
         let plain: Vec<u32> = Vec::new();
@@ -2228,5 +2129,297 @@ mod gpu {
             }
         }
         assert!(saw_own_positive, "expected at least one wave64>32 on wave32-host case to run own_bits::find");
+    }
+
+    /// FNV-1a over `bytes`: the DXIL of a translation, as a number to pin.
+    fn fnv(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+
+    /// `s_load_dwordx4 s[12:15]` of the descriptor at byte `s3` of the
+    /// view heap (`s7`, its address's high half, 0), then `access`.
+    fn heap_program(access: &[u32]) -> Vec<u32> {
+        let mut body = vec![s_mov_b32(7, 0x80)];
+        body.extend(s_load_dwordx4_at(12, 6, 3));
+        body.extend_from_slice(access);
+        body
+    }
+
+    /// Programs whose one buffer access goes through the descriptor the
+    /// view heap gives in `s[12:15]` ([`heap_program`]): a raw load, a raw
+    /// load by element, a byte load, a store, an atomic, a format load by
+    /// each kind of instruction.
+    fn heap_access_programs() -> Vec<(&'static str, Vec<u32>)> {
+        let accesses: [(&str, Vec<u32>); 7] = [
+            ("load", mubuf(0x0C, 0, 0, 12, false, 4).to_vec()),
+            ("load by element", mubuf(0x0C, 0, 5, 12, true, 0).to_vec()),
+            ("byte load", mubuf(0x08, 0, 0, 12, false, 0).to_vec()),
+            ("store", buffer_store_dword(1, 12, 64).to_vec()),
+            ("atomic", buffer_atomic(0x32, 0, 5, 12, true, true).to_vec()),
+            ("tbuffer format load", mtbuf(0, 0, 12, 1).to_vec()),
+            (
+                "buffer format load",
+                mubuf(0x00, 0, 5, 12, true, 0).to_vec(),
+            ),
+        ];
+        accesses
+            .into_iter()
+            .map(|(name, access)| (name, heap_program(&access)))
+            .collect()
+    }
+
+    /// The handles of a translation of `body` made with the check of a
+    /// slot ([`lower::Lowered::checked_heap_handles`]).
+    fn checked_handles(body: &[u32], heap: bool) -> u32 {
+        let mut checked = 0;
+        build_cs_with_table_entry(body, heap, None, |l| checked = l.checked_heap_handles);
+        checked
+    }
+
+    /// Where a program picks its buffer from the view heap and the host has
+    /// a null slot (the title limit), the handle of every access is the
+    /// descriptor's slot where the host's table of strides says it is a
+    /// buffer view and the null slot where it says 0: one check for the
+    /// handle of each access, three for the atomic (its raw handle and its
+    /// two typed ones). Without a null slot there is nothing to read
+    /// instead, and nothing is checked.
+    #[test]
+    fn heap_picked_buffer_accesses_check_their_slot_against_the_stride() {
+        let want = [
+            ("load", 1),
+            ("load by element", 1),
+            ("byte load", 1),
+            ("store", 1),
+            ("atomic", 3),
+            ("tbuffer format load", 1),
+            ("buffer format load", 1),
+        ];
+        for (null, scale) in [(NULL_SLOT, 1), (0, 0)] {
+            let _null = NullSlot::set(null);
+            for ((name, body), (named, checks)) in heap_access_programs().into_iter().zip(want) {
+                assert_eq!(name, named);
+                assert_eq!(
+                    checked_handles(&body, true),
+                    checks * scale,
+                    "{name}, null slot {null}"
+                );
+            }
+        }
+    }
+
+    /// Each kind of buffer handle reads a null view of its own kind where
+    /// its slot holds no buffer: a shader resource or unordered one, raw or
+    /// typed with the handle's channels, each in a slot of its own past the
+    /// loop report's. A handle of no buffer has none.
+    #[test]
+    fn each_kind_of_buffer_handle_has_its_own_null_view() {
+        use super::super::{
+            NULL_BUFFERS, NullBuffer, NullChannels, loop_report_slot, null_buffer_slot,
+        };
+        let _null = NullSlot::set(NULL_SLOT);
+        let view = |unordered, channels| {
+            Some(NullBuffer {
+                unordered,
+                channels,
+            })
+        };
+        let handles = [
+            ((11, 0), view(false, NullChannels::Raw)),
+            ((11 | 0x1000, 0), view(true, NullChannels::Raw)),
+            ((10, 0x105), view(false, NullChannels::Unsigned)),
+            ((10, 0x405), view(false, NullChannels::Unsigned)),
+            ((10, 0x409), view(false, NullChannels::Float)),
+            ((10 | 0x1000, 0x105), view(true, NullChannels::Unsigned)),
+            ((10 | 0x1000, 0x104), view(true, NullChannels::Signed)),
+            ((10 | 0x1000, 0x409), view(true, NullChannels::Float)),
+            ((2, 0x409), None),
+        ];
+        for (props, want) in handles {
+            assert_eq!(NullBuffer::for_handle(props), want, "{props:#x?}");
+        }
+        let slots: Vec<u32> = NULL_BUFFERS.iter().map(|&v| null_buffer_slot(v)).collect();
+        let first = loop_report_slot() + 1;
+        assert_eq!(
+            slots,
+            (first..first + NULL_BUFFERS.len() as u32).collect::<Vec<_>>()
+        );
+        assert!(
+            slots.iter().all(|&s| s < RUN_SLOTS),
+            "{slots:?} fit in the test heap"
+        );
+    }
+
+    /// Buffers that do not come from the view heap (from a table, here)
+    /// translate as they did before the check of a heap slot, with a null
+    /// slot or without: no check, and the very DXIL (pinned from the
+    /// translation as it was at v1.2.0, aaa8e28).
+    #[test]
+    fn buffers_not_picked_from_the_heap_translate_as_before() {
+        // (a null slot moves the slot a table's constants are read through,
+        // so the DXIL is not the same with one and without)
+        let want: [(u32, [(&str, u64); 3]); 2] = [
+            (
+                0,
+                [
+                    ("load", 0x9925_1c2b_8f23_d6ac),
+                    ("atomic", 0x59a3_8ce7_07c3_ff09),
+                    ("tbuffer format load", 0x414c_0c3d_f72f_bccb),
+                ],
+            ),
+            (
+                NULL_SLOT,
+                [
+                    ("load", 0xf1ff_2bd5_868d_3c72),
+                    ("atomic", 0x9105_ea5e_3484_d145),
+                    ("tbuffer format load", 0x19c4_c54b_9ac8_481c),
+                ],
+            ),
+        ];
+        let setup = [
+            s_mov_b32(7, 0x80),
+            vop1(0x001, 5, 129),
+            vop1(0x001, 0, 135),
+            vop1(0x001, 1, 131),
+        ];
+        let with = |access: [u32; 2]| [setup.as_slice(), access.as_slice()].concat();
+        let programs = [
+            ("load", with(mubuf(0x0C, 0, 0, 8, false, 4))),
+            ("atomic", with(buffer_atomic(0x32, 0, 5, 8, false, true))),
+            (
+                "tbuffer format load",
+                [buffer_store_dword(1, 8, 0), mtbuf(0, 0, 8, 1)].concat(),
+            ),
+        ];
+        for (null, hashes) in want {
+            let _null = NullSlot::set(null);
+            for ((name, body), (named, hash)) in programs.iter().zip(hashes) {
+                assert_eq!(*name, named);
+                let mut checked = 0;
+                let shader = build_cs_with_table_entry(body, false, None, |l| {
+                    checked = l.checked_heap_handles
+                });
+                assert_eq!(checked, 0, "{name}, null slot {null}");
+                assert_eq!(
+                    fnv(&shader.dxil),
+                    hash,
+                    "{name}, null slot {null}: the DXIL is not the base's"
+                );
+            }
+        }
+    }
+    /// A raw access through a view-heap slot whose entry in the host's
+    /// table of strides is 0 (a texture, a texture with no resource) has no
+    /// buffer behind it: a load gives 0, and a store and an atomic change
+    /// nothing, where read as a buffer the slot's descriptor bits are a
+    /// buffer address no allocation owns, which has removed the device.
+    /// Through a slot that holds a buffer view the access runs as it always
+    /// did (`want` of the control). On the hardware adapter and WARP; with
+    /// `LARP_TEST_GBV` (the debug layer and GPU-based validation) the
+    /// hardware backend must run and the debug layer must report no
+    /// corruption, error or warning.
+    #[test]
+    fn a_heap_slot_that_holds_no_buffer_view_reads_zero_and_takes_no_store() {
+        let gbv = std::env::var_os("LARP_TEST_GBV").is_some();
+        let _null = NullSlot::set(NULL_SLOT);
+        let held = |slot, stride, held| Typed {
+            slot,
+            format: DXGI_FORMAT_R32_TYPELESS,
+            stride,
+            read: None,
+            held,
+        };
+        let readback = mubuf(0x0C, 0, 0, 8, false, 64);
+        let programs: [(&str, Vec<u32>, Typed, u32); 3] = [
+            (
+                "load",
+                heap_program(&mubuf(0x0C, 0, 0, 12, false, 0)),
+                held(1, 1, Held::RawSrv([0xC0FF_EE01, 0])),
+                0xC0FF_EE01,
+            ),
+            (
+                "store",
+                heap_program(&[buffer_store_dword(1, 12, 64), readback].concat()),
+                held(1, 1, Held::RawUav),
+                0xDEAD_BEEF,
+            ),
+            (
+                "atomic",
+                heap_program(
+                    &[
+                        &[vop1(0x001, 5, 192)][..],
+                        &buffer_atomic(0x32, 1, 5, 12, true, false),
+                        &readback,
+                    ]
+                    .concat(),
+                ),
+                held(1, 1, Held::RawUav),
+                0xDEAD_BEEF,
+            ),
+        ];
+        let mut wrong = Vec::new();
+        let mut ran = Vec::new();
+        let mut skipped = Vec::new();
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let _one = super::super::host::GPU_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let host = match checked_device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("{backend}: no device: {e}");
+                    skipped.push(format!("{backend}: no device: {e}"));
+                    continue;
+                }
+            };
+            clear_debug_messages(&host);
+            for (name, body, control, want) in &programs {
+                let shader = build_cs(body, true);
+                let slots = [
+                    ("a buffer view", *control, *want),
+                    ("a texture", held(2, 0, Held::Texture), 0),
+                    (
+                        "a texture with no resource",
+                        held(3, 0, Held::NullTexture),
+                        0,
+                    ),
+                ];
+                for (what, slot, want) in slots {
+                    let case = [0xDEAD_BEEF, 0, 0, 32 * slot.slot];
+                    match run(&host, &shader, &[case], Some(slot)) {
+                        Ok(got) if got == [want] => {}
+                        Ok(got) => wrong.push(format!(
+                            "{backend}: {name} through {what}: {:#010x}, want {want:#010x}",
+                            got[0]
+                        )),
+                        Err(e) => panic!("{backend}: {name} through {what}: {e}"),
+                    }
+                }
+            }
+            let messages = match debug_messages(&host) {
+                Ok(messages) => messages,
+                Err(e) if gbv => panic!("{backend}: LARP_TEST_GBV: {e}"),
+                Err(_) => Vec::new(),
+            };
+            for (severity, m) in messages {
+                eprintln!("{backend} debug layer ({severity}): {m}");
+                if gbv && severity <= 2 {
+                    wrong.push(format!(
+                        "{backend}: debug layer message of severity {severity}: {m}"
+                    ));
+                }
+            }
+            ran.push(backend);
+        }
+        if gbv {
+            assert!(
+                ran.contains(&"hardware"),
+                "LARP_TEST_GBV: the hardware backend did not run ({})",
+                skipped.join("; ")
+            );
+        }
+        assert!(!ran.is_empty(), "no SM 6.6 device ({})", skipped.join("; "));
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }

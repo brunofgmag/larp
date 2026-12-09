@@ -9727,9 +9727,9 @@ impl<'a> Lower<'a> {
         self.handle_unless(site, src, sampler, props, None)
     }
 
-    /// [`Self::handle`], and with `is_buffer` a handle of the null slot
-    /// ([`super::shader::view_title_limit`]) in place of the descriptor's
-    /// slot when `is_buffer` is false: the check of
+    /// [`Self::handle`], and with `is_buffer` a handle of the null buffer
+    /// view of its kind ([`super::shader::null_buffer_slot`]) in place of the
+    /// descriptor's slot when `is_buffer` is false: the check of
     /// [`Self::heap_buffer_check`]. Only a descriptor loaded from a heap or
     /// a table has a slot to swap.
     fn handle_unless(
@@ -9748,7 +9748,7 @@ impl<'a> Lower<'a> {
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
                 let index = self.listed(src, index, sampler, props);
-                let index = self.or_null_slot(index, is_buffer);
+                let index = self.or_null_slot(index, is_buffer, props)?;
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
@@ -10290,17 +10290,20 @@ impl<'a> Lower<'a> {
     }
 
     /// `slot`, or where `is_buffer` ([`Self::heap_buffer_check`]) is false
-    /// the null slot ([`super::shader::view_title_limit`]).
-    fn or_null_slot(&mut self, slot: V, is_buffer: Option<V>) -> V {
+    /// the slot of the null buffer view a handle of `props` reads
+    /// ([`super::shader::null_buffer_slot`]).
+    fn or_null_slot(&mut self, slot: V, is_buffer: Option<V>, props: (u32, u32)) -> Result<V, Why> {
         let Some(is_buffer) = is_buffer else {
-            return slot;
+            return Ok(slot);
         };
+        let view = super::shader::NullBuffer::for_handle(props)
+            .ok_or("a checked heap handle of no buffer")?;
         #[cfg(all(test, windows))]
         {
             self.checked_heap_handles += 1;
         }
-        let null = self.s.m.i32(super::shader::view_title_limit());
-        self.s.m.select(self.cur, is_buffer, slot, null)
+        let null = self.s.m.i32(super::shader::null_buffer_slot(view));
+        Ok(self.s.m.select(self.cur, is_buffer, slot, null))
     }
 
     /// For a buffer access through a view the program picks from the view
@@ -10312,7 +10315,8 @@ impl<'a> Lower<'a> {
     /// the device (the title's meshlet culling picks its buffers by an
     /// index from GPU data). The access goes through
     /// [`Self::handle_unless`] with this, so a slot that is no buffer reads
-    /// the null slot: loads give 0, stores and atomics do nothing. The
+    /// the null buffer view of the handle's kind: loads give 0, stores and
+    /// atomics do nothing. The
     /// scalar path does the same by guarding its raw read on the stride.
     /// `None` where there is nothing to check: no heap pick, or no null slot
     /// (a translation with no host, which has no title limit either).
