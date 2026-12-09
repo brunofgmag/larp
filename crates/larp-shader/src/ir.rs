@@ -1068,11 +1068,13 @@ fn leave_out(p: &Program, blocks: &mut [Block], b: usize, next: usize) {
     }
 }
 
-/// Whether the stripped forms of the program being translated keep the branches they leave
-/// out as marks and keep a wave with no lane left there from the region behind them: for the
-/// programs `emit::by_hash::STRIPPED_GONE` names ([`with_gone`]). The stripped forms of other
-/// programs leave such a wave to walk the region like any other (its scalar loads and loops on
-/// whatever its registers hold).
+/// Whether the stripped forms of the program being translated keep the `s_cbranch_execz`
+/// branches they leave out as marks and keep a wave with no lane left there from the region
+/// behind them: for the programs `emit::by_hash::STRIPPED_GONE` names ([`with_gone`]). The
+/// stripped forms of other programs leave such a wave to walk the region like any other (its
+/// scalar loads and loops on whatever its registers hold). An early-out over a far jump
+/// (`s_cbranch_execnz`, [`early_out_continuation`]) has no mark either way: a wave with no
+/// lane left there walks the rest of the program.
 pub(crate) fn gone_on() -> bool {
     GONE.get()
 }
