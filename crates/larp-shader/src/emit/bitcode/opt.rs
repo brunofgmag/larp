@@ -1783,7 +1783,7 @@ impl Module {
         Some(*bits)
     }
 
-    fn float_k(&self, v: V) -> Option<f32> {
+    fn float_const_k(&self, v: V) -> Option<f32> {
         self.float_bits_k(v).map(f32::from_bits)
     }
 
@@ -2330,7 +2330,7 @@ impl Module {
                                         None
                                     };
                                     let pos = other.is_some_and(|o| {
-                                        self.float_k(o)
+                                        self.float_const_k(o)
                                             .is_some_and(|k| k.is_finite() && k >= f32::MIN_POSITIVE)
                                     });
                                     (pos, pos)
@@ -2373,7 +2373,7 @@ impl Module {
         }
 
         let is_zero_f32 = |m: &Self, v: V| -> bool {
-            m.float_k(v).is_some_and(|k| k == 0.0 && !k.is_nan())
+            m.float_const_k(v).is_some_and(|k| k == 0.0 && !k.is_nan())
         };
         let oeq_zero_of = |m: &Self, v: V| -> Option<V> {
             let V::Inst(ci) = v else { return None };
