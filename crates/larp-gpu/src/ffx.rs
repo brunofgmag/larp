@@ -411,10 +411,25 @@ fn effects_beside(loader: &str) -> Vec<std::path::PathBuf> {
 /// loader finds them already loaded. It asks for them by name alone, and a
 /// bare name is looked for beside `larp.exe`, not beside the loader: from any
 /// other folder the runtime offered no upscaler and no frame generation.
+///
+/// Loading them first also fixes their version for the run. Windows answers a
+/// request by name alone with the module of that name already loaded, wherever
+/// it came from. So the loader gets these copies even when another folder
+/// holds a newer one. That is intended, because the copies beside the loader
+/// are the ones that go with it.
+///
 /// Each library is logged, so a user's log shows that this ran, and one that
-/// does not load is logged with the system's error code.
+/// does not load is logged with the system's error code. A folder with none of
+/// them is logged too, so the log answers for both outcomes.
 fn load_effects_beside(loader: &str) {
-    for path in effects_beside(loader) {
+    let found = effects_beside(loader);
+    if found.is_empty() {
+        tracing::info!(
+            "FidelityFX: no effect library beside {loader}, so the loader looks for them by name alone"
+        );
+        return;
+    }
+    for path in found {
         match load_library(&path.display().to_string()) {
             Ok(_) => tracing::info!(
                 "FidelityFX: {} loaded before the loader asks for it",
@@ -512,6 +527,19 @@ mod effects_tests {
         let found = effects_beside(&loader.display().to_string());
         std::fs::remove_dir_all(&folder).expect("the folder removed");
         assert_eq!(found, [folder.join(EFFECTS[1])]);
+    }
+
+    /// A loader whose folder holds no effect library gets none, and the
+    /// preload logs that instead of staying silent.
+    #[test]
+    fn a_folder_without_effects_gives_none() {
+        let folder =
+            std::env::temp_dir().join(format!("larp-ffx-no-effects-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("the folder");
+        let loader = folder.join("amd_fidelityfx_loader_dx12.dll");
+        let found = effects_beside(&loader.display().to_string());
+        std::fs::remove_dir_all(&folder).expect("the folder removed");
+        assert!(found.is_empty());
     }
 
     /// A file that is no library fails to load, and the failure carries the
