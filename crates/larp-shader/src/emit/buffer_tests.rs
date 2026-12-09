@@ -1101,6 +1101,98 @@ mod gpu {
         assert_eq!(emitted.dxil, paired.dxil);
     }
 
+    /// Lane `n` of a console wave writes `n + v2` to its dword of group memory under a mask, and
+    /// the next instruction, under the same mask, reads the dword of lane `n ^ 32`, its peer in
+    /// the other half of the wave. The mask holds the lanes below `v1`. `v1` and `v2` are the
+    /// first two root constants. Then every lane leaves in `v0` the number of lanes that did not
+    /// read their peer's `(n ^ 32) + v2`.
+    fn peer_exchange() -> Vec<u32> {
+        let mut body = Vec::new();
+        body.extend([0xD765_0005, 126 | 128 << 9]); // v_mbcnt_lo_u32_b32 v5, exec_lo, 0
+        body.extend([0xD766_0005, 127 | 261 << 9]); // v_mbcnt_hi_u32_b32 v5, exec_hi, v5
+        let in_mask = 0x7C00_0000 | 0xC1 << 17 | 1 << 9 | vgpr(5) as u32;
+        let wrong = 0x7C00_0000 | 0xC5 << 17 | 10 << 9 | vgpr(9) as u32;
+        body.extend([
+            0x340C_0A82,              // v_lshlrev_b32 v6, 2, v5
+            0x4A0E_0B02,              // v_add_nc_u32 v7, v2, v5
+            0x3A10_0AA0,              // v_xor_b32 v8, 32, v5
+            0x4A14_1102,              // v_add_nc_u32 v10, v2, v8
+            0x3410_1082,              // v_lshlrev_b32 v8, 2, v8
+            in_mask,                  // v_cmp_lt_u32 vcc, v5, v1
+            s_and_saveexec_vcc64(12), // s_and_saveexec_b64 s[12:13], vcc
+        ]);
+        body.extend([0xD834_0000, 0x0000_0706]); // ds_write_b32 v6, v7
+        body.extend([0xD8D8_0000, 0x0900_0008]); // ds_read_b32 v9, v8
+        body.extend([
+            0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+            0xBEFE_040C,              // s_mov_b64 exec, s[12:13]
+            wrong,                    // v_cmp_ne_u32 vcc, v9, v10
+            0xBE90_106A,              // s_bcnt1_i32_b64 s16, vcc
+            vop1(0x001, 0, sgpr(16)), // v_mov_b32 v0, s16
+        ]);
+        body
+    }
+
+    /// Whether `host` runs waves of `lanes` lanes (between its `WaveLaneCountMin` and
+    /// `WaveLaneCountMax`).
+    fn takes_waves_of(host: &Host, lanes: u32) -> bool {
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: a plain feature query with a valid out pointer.
+        let asked = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut o).cast(),
+                size_of_val(&o) as u32,
+            )
+        };
+        asked.is_ok() && (o.WaveLaneCountMin..=o.WaveLaneCountMax).contains(&lanes)
+    }
+
+    /// [`peer_exchange`] in a group of one console wave, as lane pairs, run with every lane in
+    /// the mask on the devices that run waves of 32. A host thread holds console lanes `n` and
+    /// `n + 32`, and the mask guards the write and the read each on its own, once per lane of
+    /// the pair. Both halves' writes must land before either half reads: a half that read
+    /// before the other half wrote would count 32 lanes. The second dispatch writes other
+    /// values, so a read of what the first one left in group memory counts too.
+    #[test]
+    fn a_masked_group_memory_write_reaches_the_other_half_before_the_next_read() {
+        let body = peer_exchange();
+        let native = cs_native(&body, false, [64, 1, 1], true, None, 256);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let (paired, wave) =
+            super::super::lane_pairs(&no_container(), &native, &p).expect("lane pairs");
+        assert_eq!(wave, Some(32));
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
+            let mut copy = paired.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        let _one = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let host = match device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                    continue;
+                }
+            };
+            if !takes_waves_of(&host, 32) {
+                eprintln!("the {label} device runs no waves of 32; skipped");
+                continue;
+            }
+            let got = run(&host, &paired, &[[64, 1000, 0, 0], [64, 2000, 0, 0]], None)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(
+                got,
+                [0, 0],
+                "{label}: lanes that did not read their peer's write"
+            );
+        }
+    }
+
     /// A console mesh program of one wave of 32 lanes with a raw buffer view in its table (user
     /// data 0, so `s8` after the 8 system SGPRs: [`HwStage::user_sgpr`]): `s[12:15]` holds the
     /// view's descriptor, the lane's number is in `v0`, then `body` runs and every lane stores
