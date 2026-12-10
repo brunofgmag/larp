@@ -515,24 +515,27 @@ impl Module {
                 }
             }
         }
+        // FINITE_MUL and COALESCE leave values unread (the guard they drop)
+        // and can declare functions, so after either the dead code pass runs
+        // again with the effects read again.
         if passes & FINITE_MUL != 0 && self.simplify_legacy_mul() {
+            dead_clean = false;
             if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-                // These passes can declare functions, so the effects are read again.
                 let effects = self.effects();
                 self.merge(passes, &effects);
             }
         }
         if passes & COALESCE != 0 && self.coalesce_raw_loads() {
+            dead_clean = false;
             if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-                // These passes can declare functions, so the effects are read again.
                 let effects = self.effects();
                 self.merge(passes, &effects);
             }
         }
         if passes & DEAD != 0 {
             if !dead_clean {
-                let effects = effects.as_deref().expect("effects computed");
-                self.drop_dead_insts(effects);
+                let effects = self.effects();
+                self.drop_dead_insts(&effects);
             }
             self.drop_unused_functions();
             self.drop_unused_tables();
