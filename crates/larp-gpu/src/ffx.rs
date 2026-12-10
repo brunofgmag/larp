@@ -412,15 +412,21 @@ fn effects_beside(loader: &str) -> Vec<std::path::PathBuf> {
 /// bare name is looked for beside `larp.exe`, not beside the loader: from any
 /// other folder the runtime offered no upscaler and no frame generation.
 ///
-/// Loading them first also fixes their version for the run. Windows answers a
-/// request by name alone with the module of that name already loaded, wherever
-/// it came from. So the loader gets these copies even when another folder
-/// holds a newer one. That is intended, because the copies beside the loader
-/// are the ones that go with it.
+/// Windows answers a request by name alone with the module of that name that
+/// is already loaded, wherever it came from. So loading these copies first
+/// also fixes their version for the run, even when another folder holds a
+/// newer one. That is intended, because the copies beside the loader are the
+/// ones that go with it. This holds only when the process had no library of
+/// that name before. When it already has one from another folder, the loader
+/// gets that copy, so the preload leaves the name alone and logs where the
+/// loaded copy came from. A second module of the same name would leave it
+/// unclear which one the loader gets.
 ///
-/// Each library is logged, so a user's log shows that this ran, and one that
-/// does not load is logged with the system's error code. A folder with none of
-/// them is logged too, so the log answers for both outcomes.
+/// The preload logs each library it loads with the file of the module that
+/// the system gave back, so a user's log shows that this ran and which copy
+/// the loader gets. It logs a library that does not load with the system's
+/// error code, and it logs a folder that has none of them, so the log
+/// answers for both outcomes.
 fn load_effects_beside(loader: &str) {
     let found = effects_beside(loader);
     if found.is_empty() {
@@ -430,10 +436,17 @@ fn load_effects_beside(loader: &str) {
         return;
     }
     for path in found {
-        match load_library(&path.display().to_string()) {
-            Ok(_) => tracing::info!(
-                "FidelityFX: {} loaded before the loader asks for it",
+        if let Some(earlier) = loaded_elsewhere(&path) {
+            tracing::warn!(
+                "FidelityFX: {earlier} was already loaded, so the loader gets that copy and {} is not loaded",
                 path.display()
+            );
+            continue;
+        }
+        match load_library(&path.display().to_string()) {
+            Ok(module) => tracing::info!(
+                "FidelityFX: {} loaded before the loader asks for it",
+                module_path(module).unwrap_or_else(|| path.display().to_string())
             ),
             Err(code) => tracing::warn!(
                 "FidelityFX: {} could not be loaded (system error {code})",
@@ -441,6 +454,44 @@ fn load_effects_beside(loader: &str) {
             ),
         }
     }
+}
+
+/// Gives the file of a module that the process already has under the name of
+/// the library at `path`, when that module came from another file. It gives
+/// none when no module of that name is loaded, or when the loaded one is
+/// `path` itself.
+fn loaded_elsewhere(path: &std::path::Path) -> Option<String> {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    let name = wide(path.file_name()?.to_str()?);
+    // SAFETY: a terminated name. The handle is only read, and no reference
+    // to the module is taken.
+    let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+    if module.is_null() {
+        return None;
+    }
+    let earlier = module_path(module as usize)?;
+    (!same_file(std::path::Path::new(&earlier), path)).then_some(earlier)
+}
+
+/// The file that the loaded `module` came from.
+fn module_path(module: usize) -> Option<String> {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+    let mut path = [0u16; 1024];
+    // SAFETY: a loaded module, and a buffer of the length given.
+    let length =
+        unsafe { GetModuleFileNameW(module as _, path.as_mut_ptr(), path.len() as u32) } as usize;
+    (length > 0 && length < path.len()).then(|| String::from_utf16_lossy(&path[..length]))
+}
+
+/// Tells whether `a` and `b` name the same file. When both exist, it resolves
+/// them and compares the results. Otherwise it compares them as text, without
+/// case and with either slash.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return a == b;
+    }
+    let text = |p: &std::path::Path| p.display().to_string().replace('/', "\\").to_lowercase();
+    text(a) == text(b)
 }
 
 /// Loads the library at `path`, with the altered search that finds the
@@ -514,7 +565,8 @@ fn load(library: Library) -> Result<String, String> {
 
 #[cfg(test)]
 mod effects_tests {
-    use super::{EFFECTS, effects_beside, load_library};
+    use super::{EFFECTS, effects_beside, load_library, loaded_elsewhere, module_path, same_file};
+    use std::path::Path;
 
     /// The effect libraries are taken from the loader's folder, and only the
     /// ones that are there.
@@ -555,5 +607,55 @@ mod effects_tests {
         let got = load_library(&path.display().to_string());
         std::fs::remove_dir_all(&folder).expect("the folder removed");
         assert_eq!(got, Err(ERROR_BAD_EXE_FORMAT));
+    }
+
+    /// `loaded_elsewhere` names the file of a library that the process already
+    /// has from another folder, and it gives nothing for that file itself.
+    /// Every process has `kernel32.dll`, so it stands in for an effect library
+    /// that something loaded before the preload.
+    #[test]
+    fn a_library_loaded_from_another_folder_is_named_with_its_file() {
+        let other = std::env::temp_dir()
+            .join("larp-ffx-elsewhere")
+            .join("kernel32.dll");
+        let earlier = loaded_elsewhere(&other).expect("kernel32.dll is loaded from its own folder");
+        assert!(
+            earlier.to_lowercase().ends_with("\\kernel32.dll"),
+            "{earlier}"
+        );
+        assert!(!same_file(Path::new(&earlier), &other));
+        assert_eq!(loaded_elsewhere(Path::new(&earlier)), None);
+        assert_eq!(
+            loaded_elsewhere(&other.with_file_name("larp-ffx-never-loaded.dll")),
+            None
+        );
+    }
+
+    /// `module_path` gives the file that a loaded module came from, which is
+    /// the file the log line names.
+    #[test]
+    fn a_loaded_module_gives_its_file() {
+        let other = std::env::temp_dir().join("kernel32.dll");
+        let file = loaded_elsewhere(&other).expect("kernel32.dll is loaded");
+        let module = load_library(&file).expect("kernel32.dll loads");
+        let got = module_path(module).expect("the module's file");
+        assert!(
+            same_file(Path::new(&got), Path::new(&file)),
+            "{got} is not {file}"
+        );
+    }
+
+    /// When the paths do not exist, `same_file` compares them without case and
+    /// with either slash.
+    #[test]
+    fn paths_compare_without_case_and_with_either_slash() {
+        assert!(same_file(
+            Path::new(r"Z:\No\Such/Folder\A.dll"),
+            Path::new("z:/no/such/folder/a.DLL")
+        ));
+        assert!(!same_file(
+            Path::new(r"Z:\no\such\a.dll"),
+            Path::new(r"Z:\no\other\a.dll")
+        ));
     }
 }
