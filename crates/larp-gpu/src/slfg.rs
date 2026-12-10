@@ -1286,7 +1286,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         };
         // The interface alone, the window's size as the frame
         // without it; a null tag when there is none for this present.
-        let mut ui_texture = ui.as_ref().and_then(|(texture, _)| describe_texture(texture, INPUT_STATE));
+        let mut ui_texture = ui.as_ref().map(|(texture, _)| abi::Resource::texture(texture.as_raw(), INPUT_STATE));
         let ui_tag = if let (Some(texture), Some((_, ui_size))) = (ui_texture.as_mut(), ui.as_ref()) {
             once!(info, size = ?ui_size, "Streamline: the interface alone tagged (UI colour and alpha)");
             abi::ResourceTag::new(texture, abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(*ui_size))
