@@ -90,6 +90,7 @@ mod halves;
 pub mod hdr;
 pub mod hwinfo;
 pub(crate) mod hudless;
+mod ui_alpha;
 mod host;
 pub mod nvapi;
 mod indirect;

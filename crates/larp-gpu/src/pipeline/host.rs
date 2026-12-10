@@ -1014,6 +1014,9 @@ impl HostPipeline {
             "host pipeline: graphics state"
         );
         let hudless = crate::hudless::classify(&bound);
+        if hudless == crate::hudless::PipelineKind::HdrInterfaceComposite {
+            crate::ui_alpha::make_variant(&host.device, &desc, &pso, &g.blend);
+        }
         Some(HostPipeline {
             compute: false,
             mesh: false,

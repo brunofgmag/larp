@@ -1083,6 +1083,8 @@ struct State {
     stepped_down: bool,
     /// The `hud_less_buffer_format` `slDLSSGSetOptions` was last given.
     hudless_format: u32,
+    /// The `ui_buffer_format` it was last given (`crate::ui_alpha`).
+    ui_format: u32,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
@@ -1162,8 +1164,10 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
-    // The frame without the interface (`draw_hudless`).
+    // The frame without the interface (`draw_hudless`), and the interface's
+    // alpha drawn with the title's composite (`crate::ui_alpha`).
     let hudless = take_hudless();
+    let ui_alpha = crate::ui_alpha::take();
     let tagged = inputs.as_ref().is_some_and(|f| {
         let constants = f.constants(previous_sizes != sizes);
         // SAFETY: constants for this frame and viewport.
@@ -1184,11 +1188,26 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             // not keep an earlier frame's (or a texture since let go).
             abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size))
         };
-        // Always three: on the stack, not allocated each present.
+        // The alpha only beside the frame without the interface, and only at
+        // the window's size: DLSS-G reads both pixel for pixel against the
+        // back buffer. Otherwise a null tag, as for the frame above.
+        let alpha_fits = hudless.is_some() && ui_alpha.as_ref().is_some_and(|(_, s)| *s == size);
+        if ui_alpha.is_some() && !alpha_fits {
+            once!(warn, alpha = ?ui_alpha.as_ref().map(|(_, s)| *s), window = ?size, "Streamline: the interface alpha does not match the window or has no frame without the interface beside it; not tagged (said once)");
+        }
+        let mut alpha = ui_alpha.as_ref().filter(|_| alpha_fits).map(|(texture, _)| abi::Resource::texture(texture.as_raw(), INPUT_STATE));
+        let alpha_tag = if let Some(alpha) = alpha.as_mut() {
+            once!(info, size = ?size, "Streamline: the interface alpha tagged, with interface recomposition");
+            abi::ResourceTag::new(alpha, abi::BUFFER_UI_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size))
+        } else {
+            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_UI_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size))
+        };
+        // Always four: on the stack, not allocated each present.
         let tags = [
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
             bare_tag,
+            alpha_tag,
         ];
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
@@ -1215,15 +1234,15 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     });
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
+        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_ALPHA]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
-        // With the frame without the interface tagged alongside.
-        state.kept.push(Box::new((f.keep, hudless.map(|(texture, _)| texture))));
+        // With the frame without the interface and the alpha tagged alongside.
+        state.kept.push(Box::new((f.keep, hudless.map(|(texture, _)| texture), ui_alpha.map(|(texture, _)| texture))));
         if state.kept.len() > 4 {
             state.kept.remove(0);
         }
@@ -1262,7 +1281,10 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     // The format of the frame without the interface, as drawn now: a change
     // (the first drawn, a new swap chain format) is given to DLSS-G too.
     let format = hudless_format();
-    if on == state.on && generated == state.generated && format == state.hudless_format {
+    // The interface alpha's format: with it and the frame without the
+    // interface, DLSS-G recomposes the interface over the generated frames.
+    let ui = if format != 0 { crate::ui_alpha::format() } else { 0 };
+    if on == state.on && generated == state.generated && format == state.hudless_format && ui == state.ui_format {
         return;
     }
     if on {
@@ -1276,13 +1298,15 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         options.color_width = size[0];
         options.color_height = size[1];
         options.hud_less_buffer_format = format;
+        options.ui_buffer_format = ui;
+        options.enable_user_interface_recomposition = if ui != 0 { abi::TRUE } else { abi::FALSE };
         options.on_error_callback = Some(present_error);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }
     };
     let was_on = state.on;
     let code = try_set(on, generated);
-    tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
+    tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), hudless_format = format, ui_format = ui, "Streamline: DLSS Frame Generation switched");
     if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
         if on && !was_on {
             crate::mfg::try_unlock_loaded_providers();
@@ -1290,6 +1314,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         state.on = on;
         state.generated = generated;
         state.hudless_format = format;
+        state.ui_format = ui;
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
             let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
@@ -1327,6 +1352,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
                 state.on = true;
                 state.generated = fallback;
                 state.hudless_format = format;
+                state.ui_format = ui;
                 state.most = state.most.min(fallback);
                 state.stepped_down = true;
                 return;
