@@ -17889,6 +17889,27 @@ impl Host {
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
+            // Under Streamline's frame generation, the frame without the
+            // interface, drawn by the same pass as the window's picture
+            // (`crate::slfg::draw_hudless`), for DLSS-G to keep the
+            // interface out of what it generates. Taken every present.
+            if streamline {
+                // `crate::dlssfg` passes the swap chain's format and colour
+                // space too, so `presented` hands over an HDR10 copy only
+                // when the swap chain is HDR10.
+                let (copy, _) = crate::hudless::presented(texture, p.format, crate::hdr::swap_chain_color_space());
+                // The picture is readable as `reads` above made it: a copy's
+                // source when copied whole, else by pixel shaders.
+                let scene = match (over.is_empty(), whole) {
+                    (true, _) => crate::slfg::Scene::WithInterface,
+                    (false, true) => crate::slfg::Scene::Whole,
+                    (false, false) => crate::slfg::Scene::Readable,
+                };
+                // In the swap chain's own format, as the back buffer it is
+                // compared with: the picture's here, but not where the back
+                // buffer is made in another format (an HDR10 one of ours).
+                crate::slfg::draw_hudless(self, list, [width, height], p.format, texture, format, scene, copy);
+            }
             crate::barriers::record_textures(list, &unread);
             if let Some((before, after)) = to_present {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
