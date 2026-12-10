@@ -542,32 +542,32 @@ mod gpu {
         }
     }
 
-    /// Holds the lock that keeps the translation's null slot
-    /// ([`super::super::set_view_title_limit`], a setting of the process)
-    /// from changing under a test that sets it, and puts it back.
-    struct NullSlot {
-        before: u32,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    static NULL_SLOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Sets the translation's null slot for the test's own thread
+    /// ([`super::super::shader::set_test_view_title_limit`]) and puts the
+    /// earlier one back. The tests that run beside it translate without it.
+    struct NullSlot(Option<u32>);
 
     impl NullSlot {
         fn set(slot: u32) -> NullSlot {
-            let lock = NULL_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let before = super::super::view_title_limit();
-            super::super::set_view_title_limit(slot);
-            NullSlot {
-                before,
-                _lock: lock,
-            }
+            NullSlot(super::super::shader::set_test_view_title_limit(Some(slot)))
         }
     }
 
     impl Drop for NullSlot {
         fn drop(&mut self) {
-            super::super::set_view_title_limit(self.before);
+            super::super::shader::set_test_view_title_limit(self.0);
         }
+    }
+
+    /// A null slot that a test sets stays on its thread. Another test that
+    /// translates at the same time gets no null slot, so its DXIL does not
+    /// change.
+    #[test]
+    fn a_test_null_slot_stays_on_its_thread() {
+        let _null = NullSlot::set(NULL_SLOT);
+        assert_eq!(super::super::view_title_limit(), NULL_SLOT);
+        let beside = std::thread::spawn(super::super::view_title_limit).join().unwrap();
+        assert_eq!(beside, 0);
     }
 
     /// A shader resource view of a texture, or with `texture` `None` of no

@@ -374,8 +374,25 @@ pub fn set_view_title_limit(null_slot: u32) {
     TITLE_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_TITLE_LIMIT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets [`TITLE_LIMIT`] for the calling thread alone and returns the
+/// earlier setting. Tests run side by side in one process, and one that
+/// needs a null slot would otherwise change what the others translate.
+#[cfg(test)]
+pub(crate) fn set_test_view_title_limit(null_slot: Option<u32>) -> Option<u32> {
+    TEST_TITLE_LIMIT.replace(null_slot)
+}
+
 /// See [`TITLE_LIMIT`].
 pub fn view_title_limit() -> u32 {
+    #[cfg(test)]
+    if let Some(null_slot) = TEST_TITLE_LIMIT.get() {
+        return null_slot;
+    }
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
