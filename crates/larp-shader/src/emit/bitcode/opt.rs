@@ -1080,8 +1080,7 @@ impl Module {
         match &self.insts[i as usize].op {
             Op::Bin(Bin::Add | Bin::Or, x, y) => self
                 .max_u32_bound(*x, depth - 1)
-                .checked_add(self.max_u32_bound(*y, depth - 1))
-                .unwrap_or(u32::MAX),
+                .saturating_add(self.max_u32_bound(*y, depth - 1)),
             Op::Bin(Bin::And, x, y) => {
                 self.max_u32_bound(*x, depth - 1).min(self.max_u32_bound(*y, depth - 1))
             }
@@ -3336,9 +3335,7 @@ impl Module {
             let mut offset: u32 = 0;
             for _ in 0..4 {
                 if let Some((32, k)) = m.int_k(base_v) {
-                    let Some(total) = offset.checked_add(k as u32) else {
-                        return None;
-                    };
+                    let total = offset.checked_add(k as u32)?;
                     return Some(RawLoadInfo {
                         inst: inst_idx,
                         pos,
