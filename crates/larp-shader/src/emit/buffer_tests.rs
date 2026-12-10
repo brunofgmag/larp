@@ -2909,12 +2909,13 @@ mod gpu {
 
         let s3 = vec![vop2(0x07, 0, vgpr(1), 2)];
 
-        let mut s4 = Vec::new();
-        s4.push(vop1(0x002, 0, vgpr(3)));
-        s4.push(0xBF00_0000 | (128u32 << 8));
-        s4.push(0xBF85_0002);
-        s4.push(vop1(0x001, 4, vgpr(2)));
-        s4.push(0xBF82_0002);
+        let mut s4 = vec![
+            vop1(0x002, 0, vgpr(3)),
+            0xBF00_0000 | (128u32 << 8),
+            0xBF85_0002,
+            vop1(0x001, 4, vgpr(2)),
+            0xBF82_0002,
+        ];
         s4.extend(vop3(0x103, 4, true, vgpr(1), 128, 0));
         s4.push(vop2(0x07, 0, vgpr(4), 1));
 
