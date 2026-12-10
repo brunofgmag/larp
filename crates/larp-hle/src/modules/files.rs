@@ -653,7 +653,13 @@ fn fread_with(
     stream: File,
     read: extern "C" fn(*mut u8, usize, usize, File) -> usize,
 ) -> usize {
-    let total = size.saturating_mul(count);
+    // An overflowing request goes to the CRT as-is, like the null-buffer
+    // case below, never through the chunked copy with a saturated total:
+    // saturating to `usize::MAX` would stream the whole file past the
+    // caller's buffer where the CRT's own arithmetic wraps instead.
+    let Some(total) = fread_total(size, count) else {
+        return read(buffer, size, count, stream);
+    };
     if buffer.is_null() || total == 0 {
         // The CRT's own checks and answer (EINVAL, or nothing to read).
         return read(buffer, size, count, stream);
@@ -681,6 +687,13 @@ fn fread_with(
             fread_chunks(buffer, size, total, stream, read, &mut fallback.spare_capacity_mut()[..want])
         }
     })
+
+}
+
+/// The bytes a `fread` of `count` items of `size` asks for, or `None`
+/// where the product overflows `usize`.
+fn fread_total(size: usize, count: usize) -> Option<usize> {
+    size.checked_mul(count)
 }
 
 /// The host CRT reads large requests straight into the caller's buffer
@@ -1371,5 +1384,13 @@ mod tests {
             "fread 64KiB re-entrant fallback (1T x {fallback_iters}): {:.2} ms",
             fb_dt.as_secs_f64() * 1e3,
         );
+    }
+
+    #[test]
+    fn an_overflowing_fread_request_has_no_total() {
+        assert_eq!(super::fread_total(4, 1024), Some(4096));
+        assert_eq!(super::fread_total(0, usize::MAX), Some(0));
+        assert_eq!(super::fread_total(usize::MAX, 2), None);
+        assert_eq!(super::fread_total(usize::MAX / 2 + 1, 2), None);
     }
 }

@@ -411,10 +411,7 @@ pub(crate) fn say(why: &str) {
     // data directory from `set_log_dir`): if what stopped the title is the
     // log itself (a writer that no longer reads the output), the lines below
     // never come out.
-    let dir = std::env::var_os("LARP_DATA_DIR")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| LOG_DIR.get().cloned());
+    let dir = larp_core::config::env_path("LARP_DATA_DIR").or_else(|| LOG_DIR.get().cloned());
     if let Some(dir) = dir {
         use std::io::Write;
         if let Ok(mut file) =

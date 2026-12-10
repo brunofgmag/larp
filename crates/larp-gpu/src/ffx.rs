@@ -376,7 +376,12 @@ fn beside_exe(dir_name: &str) -> Result<String, String> {
 
 /// The DLL to load for `library`, or why there is none to look for.
 fn library_path(library: Library) -> Result<String, String> {
-    let named = |var: &str| std::env::var(var).ok().filter(|p| !p.trim().is_empty());
+    library_path_in(library, |var| larp_core::config::env_path(var).and_then(|p| p.to_str().map(str::to_owned)))
+}
+
+/// [`library_path`] with the folder variables read by `named` (none for
+/// unset), without the spaces and quotes cmd keeps.
+fn library_path_in(library: Library, named: impl Fn(&str) -> Option<String>) -> Result<String, String> {
     match library {
         Library::Amd => {
             let folder = match named("LARP_FSR_PATH") {
@@ -400,13 +405,22 @@ fn library_path(library: Library) -> Result<String, String> {
 }
 
 /// The effect libraries AMD's loader asks for by name alone.
-const EFFECTS: [&str; 2] = ["amd_fidelityfx_upscaler_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"];
+const EFFECTS: [&str; 2] = [
+    "amd_fidelityfx_upscaler_dx12.dll",
+    "amd_fidelityfx_framegeneration_dx12.dll",
+];
 
 /// The effect libraries ([`EFFECTS`]) that sit in the folder of the loader at
 /// `loader`.
 fn effects_beside(loader: &str) -> Vec<std::path::PathBuf> {
-    let Some(folder) = std::path::Path::new(loader).parent() else { return Vec::new() };
-    EFFECTS.iter().map(|name| folder.join(name)).filter(|path| path.is_file()).collect()
+    let Some(folder) = std::path::Path::new(loader).parent() else {
+        return Vec::new();
+    };
+    EFFECTS
+        .iter()
+        .map(|name| folder.join(name))
+        .filter(|path| path.is_file())
+        .collect()
 }
 
 /// Loads the effect libraries that sit beside the loader at `loader`, so the
@@ -529,5 +543,26 @@ mod effects_tests {
         let got = load_library(&path.display().to_string());
         std::fs::remove_dir_all(&folder).expect("the folder removed");
         assert_eq!(got, Err(ERROR_BAD_EXE_FORMAT));
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::{Library, library_path_in};
+
+    #[test]
+    fn a_quoted_folder_variable_names_the_folder_inside_the_quotes() {
+        // As `library_path` reads it: cmd keeps the quotes of
+        // `set LARP_DITTOSR_PATH="D:\My Games\dittosr"`.
+        let quoted = |var: &str| {
+            (var == "LARP_DITTOSR_PATH")
+                .then(|| larp_core::config::env_path_value(r#" "D:\My Games\dittosr\" "#.as_ref()))
+                .flatten()
+                .map(|p| p.display().to_string())
+        };
+        assert_eq!(
+            library_path_in(Library::Ditto, quoted).as_deref(),
+            Ok(r"D:\My Games\dittosr\amd_fidelityfx_dx12.dll")
+        );
     }
 }

@@ -208,10 +208,10 @@ mod gpu {
     fn build_cs_with_table_entry(
         body: &[u32],
         heap: bool,
-        extra_uav: Option<u32>,
+        extra_view: Option<(u32, ResourceType)>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav.map(|d| (d, ResourceType::Uav)), 0, check)
+        build_cs_full(body, heap, [1, 1, 1], false, false, extra_view, 0, check)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -348,6 +348,38 @@ mod gpu {
     }
 
     #[test]
+    fn scalar_table_srv_reads_at_computed_offsets_take_a_bounded_view_by_hash() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+
+        let mut descriptor = s_load_dwordx4(12, 4);
+        descriptor[1] |= 32; // table slot 1, entry 1
+        // s_buffer_load_dwordx2 s[16:17], s[12:15], immediate 8 or register s0.
+        for listed in [false, true] {
+            let _lowering = enter_lowering(Lowering {
+                bounded_scalar_reads: listed,
+                ..Lowering::default()
+            });
+            for (offset, computed) in [((125 << 25) | 8, false), (0, true)] {
+                let mut body = descriptor.to_vec();
+                body.extend([0xf424_0406, offset]);
+                body.push(vop1(0x001, 0, sgpr(17)));
+                build_cs_with_table_entry(&body, false, Some((8, ResourceType::Srv)), |lowered| {
+                    // Only a read the code places may pass the view's end, and only a
+                    // program `by_hash` names is bound by it: every other keeps the heap form.
+                    assert_eq!(
+                        lowered.slot_views.contains(&(1, 1)),
+                        listed && computed,
+                        "listed {listed}, computed {computed}"
+                    );
+                });
+                build_cs_with_table_entry(&body, false, Some((8, ResourceType::Cbv)), |lowered| {
+                    assert!(!lowered.slot_views.contains(&(1, 1)));
+                });
+            }
+        }
+    }
+
+    #[test]
     fn scalar_uint_table_uav_emits_integer_load_and_full_mask_store() {
         use super::super::by_hash::{Lowering, enter_lowering};
 
@@ -363,7 +395,7 @@ mod gpu {
             body.extend(mubuf(0x07, 1, 5, 12, true, 0));
             body.extend(mubuf(0x00, 0, 5, 12, true, 0));
             // Put the next descriptor inside the same declared UAV range; it is not the UINT view.
-            build_cs_with_table_entry(&body, false, Some(480), |lowered| {
+            build_cs_with_table_entry(&body, false, Some((480, ResourceType::Uav)), |lowered| {
                 assert_eq!(
                     lowered.typed_buffer_accesses,
                     [

@@ -653,7 +653,12 @@ impl Convolver {
             let (re, im) = (&mut self.re, &mut self.im);
             re.fill(0.0);
             im.fill(0.0);
-            re[..p].copy_from_slice(&input[c * p..][..p]);
+            // A sample that is not finite counts as silence. Once in the
+            // spectra ring, it would turn every output sample to NaN for as
+            // many blocks as the response has partitions (#5132).
+            for (r, &s) in re[..p].iter_mut().zip(&input[c * p..][..p]) {
+                *r = if s.is_finite() { s } else { 0.0 };
+            }
             self.fft.run(re, im, false);
             let slot = self.at * bins;
             self.x_re[c][slot..][..bins].copy_from_slice(&re[..bins]);
@@ -927,6 +932,33 @@ mod tests {
             for j in 0..p {
                 assert!((out[c * p + j] - j as f32 / p as f32).abs() < 1e-5);
             }
+        }
+    }
+
+    #[test]
+    fn non_finite_input_is_silence() {
+        let p = 8;
+        let mut h = vec![0.0f32; 3 * p];
+        h[4] = 1.0;
+        h[p + 7] = 0.5;
+        h[2 * p + 1] = 0.25;
+        let mut dirty = Convolver::new(&h, 1, Layout::Samples { planar: false }, p, 1, 1 << 20);
+        let mut clean = Convolver::new(&h, 1, Layout::Samples { planar: false }, p, 1, 1 << 20);
+        let mut good = vec![0.0f32; p];
+        good[0] = 1.0;
+        good[5] = 0.25;
+        let mut bad = good.clone();
+        bad[1] = f32::NAN;
+        bad[2] = f32::INFINITY;
+        bad[3] = f32::NEG_INFINITY;
+        let zeros = vec![0.0f32; p];
+        let (mut a, mut b) = (vec![0.0f32; p], vec![0.0f32; p]);
+        // The block itself, then the blocks the bad samples stay in the ring for.
+        for (block, (d, c)) in [(&bad, &good), (&zeros, &zeros), (&zeros, &zeros), (&zeros, &zeros)].into_iter().enumerate() {
+            dirty.process(d, &mut a, Ramp::ONE);
+            clean.process(c, &mut b, Ramp::ONE);
+            assert!(a.iter().all(|s| s.is_finite()), "block {block}: not finite");
+            assert_eq!(a, b, "block {block}");
         }
     }
 
