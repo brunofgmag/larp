@@ -21,18 +21,23 @@ use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 /// One register dword. Scalar codes as in [`Operand::Scalar`]: 0-105 SGPRs,
 /// 106/107 VCC, 108-123 trap temporaries, 124 M0, 126/127 EXEC. Codes from
 /// [`PARKED`] up are scalars the compiler parked in VGPR lanes (`unspill`):
-/// no machine instruction names them.
+/// they name no machine register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Reg {
     S(u8),
     Scc,
     V(u8),
+    /// Bit 9 of HW_REG_MODE, which scalar instructions set for the entire wave.
+    ModeIeee,
 }
 
 pub const VCC: u8 = 106;
 pub const M0: u8 = 124;
 pub const EXEC: u8 = 126;
-/// The first scalar code past the machine's (0-127): see [`Reg`].
+/// The first scalar code past the machine's (0-127): see [`Reg`]. Only
+/// scalar ALU instructions (`Fields::Sop`, where `build` writes parked codes
+/// into moves) may carry it and the codes above it; elsewhere the IR refuses
+/// them.
 pub const PARKED: u8 = 128;
 
 /// An SSA value: the content of one register dword (SCC: one bit).
@@ -224,6 +229,7 @@ pub(crate) fn build_on(
     let next_offsets: Vec<Option<usize>> = (0..list.len())
         .map(|i| list.get(i + 1).map(|n| n.offset))
         .collect();
+    let mut writes_ieee = false;
     for (n, ((machine, flow), next)) in list.into_iter().zip(flows).zip(next_offsets).enumerate() {
         let b = leaders.partition_point(|&l| l <= machine.offset) - 1;
         let name = machine.name().ok_or(ShaderError::Unsupported {
@@ -254,6 +260,7 @@ pub(crate) fn build_on(
             };
         }
         if let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs)? {
+            writes_ieee |= writes.last() == Some(&Reg::ModeIeee);
             // Lanes disabled in EXEC keep the old value.
             for w in writes.iter().filter(|w| matches!(w, Reg::V(_))) {
                 if !reads.contains(w) {
@@ -267,6 +274,13 @@ pub(crate) fn build_on(
                 reads: unset(reads),
                 writes: unset(writes),
             });
+        }
+    }
+    if writes_ieee {
+        for inst in blocks.iter_mut().flat_map(|block| &mut block.insts) {
+            if inst.name() == "v_med3_f32" {
+                inst.reads.push((Reg::ModeIeee, NONE));
+            }
         }
     }
     link(&mut blocks);
@@ -289,7 +303,7 @@ pub(crate) fn build_on(
 /// of those two forms with a constant lane is such a store: lane K of it is a
 /// scalar register by another name. Each (VGPR, lane) gets a register code
 /// the program does not use (the trap temporaries first, then SGPRs it never
-/// names, then codes from [`PARKED`] up, which no machine word can hold), and
+/// names, then codes from [`PARKED`] up, which name no machine register), and
 /// the save and the restore become `s_mov_b32` to and from it. Returns those
 /// moves (index in `list`, destination code, source code) in order, for
 /// `build` to put the codes into the decoded fields. They are then copies for
@@ -386,7 +400,7 @@ fn unspill(
                     Reg::S(c) => used[usize::from(c)] = true,
                     Reg::V(r) if park.is_some_and(|p| p.1 == r) => stores[usize::from(r)] = true,
                     Reg::V(r) => other[usize::from(r)] = true,
-                    Reg::Scc => {}
+                    Reg::Scc | Reg::ModeIeee => {}
                 }
             }
         }
@@ -1702,7 +1716,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         for phi in &join.phis {
             let scalar = match phi.reg {
                 Reg::S(c) => c != 126 && c != 127,
-                Reg::Scc => true,
+                Reg::Scc | Reg::ModeIeee => true,
                 Reg::V(_) => false,
             };
             // (a join nothing reads shows no one the difference)
@@ -1836,8 +1850,8 @@ fn copy_through_phis(p: &Program, copy: &mut std::collections::HashMap<Value, Va
 
 /// Placeholder before renaming.
 pub(crate) const NONE: Value = Value(u32::MAX);
-/// Scalar codes 0-255 (from [`PARKED`] up: parked scalars), SCC, VGPRs 0-255.
-const REGS: usize = 256 + 1 + 256;
+/// Scalar codes 0-255 (from [`PARKED`] up: parked scalars), SCC, VGPRs 0-255, MODE.IEEE.
+const REGS: usize = 256 + 1 + 256 + 1;
 type RegSet = [u64; REGS.div_ceil(64)];
 
 fn index(reg: Reg) -> usize {
@@ -1845,6 +1859,7 @@ fn index(reg: Reg) -> usize {
         Reg::S(c) => usize::from(c),
         Reg::Scc => 256,
         Reg::V(r) => 257 + usize::from(r),
+        Reg::ModeIeee => 513,
     }
 }
 
@@ -1852,7 +1867,9 @@ fn reg_at(i: usize) -> Reg {
     match i {
         0..256 => Reg::S(i as u8),
         256 => Reg::Scc,
-        _ => Reg::V((i - 257) as u8),
+        257..=512 => Reg::V((i - 257) as u8),
+        513 => Reg::ModeIeee,
+        _ => unreachable!("register index outside RegSet"),
     }
 }
 
@@ -1868,7 +1885,7 @@ fn contains(set: &RegSet, reg: Reg) -> bool {
 
 /// In [`Reg`] order, which is also index order. Ported from slatefield's
 /// sparse register-set walk in VIctory/Darner: most blocks use only a
-/// handful of the 513 possible registers.
+/// handful of registers.
 fn members(set: &RegSet) -> impl Iterator<Item = Reg> + '_ {
     let (mut word, mut bits) = (0, set[0]);
     std::iter::from_fn(move || loop {
@@ -2279,8 +2296,10 @@ fn effects(
     };
     let mask = |code: u8| (0..lanes).map(move |i| Reg::S(code + i));
     let (mut r, mut w) = (Vec::new(), Vec::new());
+    // `build` writes parked codes only into the scalar ALU moves `unspill` makes.
+    let allow_parked = matches!(fields, Fields::Sop { .. });
     let regs = |op: &Operand, out: &mut Vec<Reg>| {
-        add_regs(op, lanes, out).map_err(|_| ShaderError::Isa {
+        add_regs(op, lanes, allow_parked, out).map_err(|_| ShaderError::Isa {
             offset: inst.offset,
             reason: "register range out of bounds",
         })
@@ -2290,7 +2309,7 @@ fn effects(
         Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }
     );
     match fields {
-        Fields::Sop { dst, src, .. } => {
+        Fields::Sop { dst, src, imm } => {
             if name.starts_with("s_movrel")
                 || name.starts_with("s_subvector_loop")
                 || matches!(name, "s_call_b64" | "s_rfe_b64")
@@ -2322,6 +2341,17 @@ fn effects(
             }
             if writes_scc(inst.encoding, name) {
                 w.push(Reg::Scc);
+            }
+            match name {
+                "s_setreg_imm32_b32" | "s_setreg_b32"
+                    if imm.and_then(gfx10::mode_bits).is_some_and(|bits| bits.contains(&gfx10::MODE_IEEE)) =>
+                {
+                    w.push(Reg::ModeIeee);
+                }
+                "s_getreg_b32" if imm.and_then(gfx10::mode_bits) == Some(gfx10::MODE_IEEE..gfx10::MODE_IEEE + 1) => {
+                    r.push(Reg::ModeIeee);
+                }
+                _ => {}
             }
         }
         Fields::Sopp { .. } => match name {
@@ -2600,15 +2630,22 @@ fn atomic_result(data: &Operand, name: &str) -> Operand {
 }
 
 /// Appends the register dwords an operand names; reading `vccz`, `execz`,
-/// `scc` or `lds_direct` reads the register behind it.
-fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
+/// `scc` or `lds_direct` reads the register behind it. Scalar codes from
+/// [`PARKED`] up name parked scalars only where `allow_parked` says so.
+fn add_regs(op: &Operand, lanes: u8, allow_parked: bool, out: &mut Vec<Reg>) -> Result<(), ()> {
     match *op {
         Operand::Scalar { code, .. } if code == gfx10::NULL => {}
         Operand::Scalar { code, dwords } => {
             let end = u16::from(code) + u16::from(dwords);
             // A machine operand ends within the machine's codes, a parked
-            // scalar (`unspill`) within those past them.
-            let limit = if code < PARKED { 128 } else { 256 };
+            // scalar (`unspill`) within those past them. An 8-bit VALU scalar
+            // destination can encode a code past the machine's, which names
+            // no register.
+            let limit = match code {
+                ..PARKED => 128,
+                _ if allow_parked => 256,
+                _ => return Err(()),
+            };
             if end > limit {
                 return Err(());
             }
