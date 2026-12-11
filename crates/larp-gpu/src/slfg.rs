@@ -65,8 +65,10 @@ const INPUT_STATE: u32 = 0x40;
 
 /// The frames without the interface, drawn as the window's picture is (the
 /// same planes pass: exposure, letterboxing), in textures of ours at rest in
-/// `NON_PIXEL_SHADER_RESOURCE` (`kBufferTypeHUDLessColor`).
-struct Hudless {
+/// `NON_PIXEL_SHADER_RESOURCE` (`kBufferTypeHUDLessColor`). The interface
+/// alone ([`UI`]) and the interface's alpha (`crate::ui_alpha`) are kept in
+/// rings of their own of the same kind.
+pub(crate) struct Hudless {
     /// One texture per back buffer Streamline holds ([`buffers`]), used in
     /// turn, so none is drawn again while a present that was given it can
     /// still be in flight.
@@ -85,15 +87,29 @@ struct Hudless {
     drawn: Option<(ID3D12Resource, [u32; 2])>,
     /// Where `drawn` came from (the frame without the interface only).
     kind: Option<Bare>,
+    /// Slots more than [`ring_len`] gives. A texture drawn in the title's
+    /// lists, ahead of the present that tags it (`crate::ui_alpha`), takes
+    /// one: the title may record the next frame's draw before that present.
+    ahead: usize,
 }
 
 impl Hudless {
-    const fn new() -> Self {
-        Hudless { ring: Vec::new(), size: [0, 0], format: 0, next: 0, retired: Vec::new(), drawn: None, kind: None }
+    pub(crate) const fn new() -> Self {
+        Self::ahead_by(0)
+    }
+
+    /// A ring with `ahead` slots more than [`ring_len`] gives.
+    pub(crate) const fn ahead_by(ahead: usize) -> Self {
+        Hudless { ring: Vec::new(), size: [0, 0], format: 0, next: 0, retired: Vec::new(), drawn: None, kind: None, ahead }
+    }
+
+    /// The format of the textures (`DXGI_FORMAT`), 0 before the first is made.
+    pub(crate) fn format(&self) -> u32 {
+        if self.ring.is_empty() { 0 } else { self.format as u32 }
     }
 
     /// Counts down the textures let go (one draw more done).
-    fn age_retired(&mut self) {
+    pub(crate) fn age_retired(&mut self) {
         self.retired.retain_mut(|(_, left)| {
             *left = left.saturating_sub(1);
             *left > 0
@@ -104,8 +120,8 @@ impl Hudless {
     /// again (one texture per present that may be in flight, [`ring_len`])
     /// after a change of the window's size or format, the old textures
     /// waiting out the presents that may still use them.
-    fn next_texture(&mut self, host: &crate::host::Host, size: [u32; 2], format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, what: &str) -> Option<ID3D12Resource> {
-        let count = ring_len(buffers());
+    pub(crate) fn next_texture(&mut self, host: &crate::host::Host, size: [u32; 2], format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, what: &str) -> Option<ID3D12Resource> {
+        let count = ring_len(buffers()) + self.ahead;
         if self.size != size || self.format != format.0 || self.ring.len() != count {
             let keep = 2 * buffers();
             let old: Vec<_> = self.ring.drain(..).map(|t| (t, keep)).collect();
@@ -315,9 +331,10 @@ pub(crate) fn draw_ui(
     }
 }
 
-/// `LARP_SL_UI=0` leaves the interface alone out ([`draw_ui`]): read
-/// once, not at each present.
-fn ui_wanted() -> bool {
+/// `LARP_SL_UI=0` leaves the interface out of DLSS-G's inputs: the
+/// interface alone ([`draw_ui`]) and the interface's alpha
+/// (`crate::ui_alpha`). Read once, not at each present.
+pub(crate) fn ui_wanted() -> bool {
     static WANTED: OnceLock<bool> = OnceLock::new();
     *WANTED.get_or_init(|| !std::env::var("LARP_SL_UI").is_ok_and(|v| v.trim() == "0"))
 }
@@ -408,11 +425,15 @@ fn take_hudless() -> Option<(ID3D12Resource, [u32; 2])> {
     HUDLESS.lock().unwrap_or_else(|e| e.into_inner()).drawn.take()
 }
 
-/// The format of the interface alone (`DXGI_FORMAT`), 0
-/// before the first is drawn: `ui_buffer_format` for `slDLSSGSetOptions`.
+/// The format of the interface buffer DLSS-G is given (`DXGI_FORMAT`):
+/// the interface alone's once one is drawn ([`draw_ui`]), else the
+/// interface's alpha's (`crate::ui_alpha`), 0 before either is drawn.
+/// `ui_buffer_format` for `slDLSSGSetOptions`.
 fn ui_format() -> u32 {
-    let held = UI.lock().unwrap_or_else(|e| e.into_inner());
-    if held.ring.is_empty() { 0 } else { held.format as u32 }
+    match UI.lock().unwrap_or_else(|e| e.into_inner()).format() {
+        0 => crate::ui_alpha::format(),
+        format => format,
+    }
 }
 
 /// Presents in a row with the interface tagged before DLSS-G is asked to
@@ -1263,6 +1284,16 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let hudless = take_hudless();
     // The interface alone (`draw_ui`), only with the frame without it.
     let ui = take_ui().filter(|_| hudless.is_some());
+    // The interface's alpha (`crate::ui_alpha`), where the title blends the
+    // interface over the frame without it itself: only beside that frame,
+    // at the window's size (DLSS-G reads it pixel for pixel against the back
+    // buffer), and not with the interface alone.
+    let alpha = crate::ui_alpha::take();
+    let alpha_fits = hudless.is_some() && ui.is_none() && alpha.as_ref().is_some_and(|(_, s)| *s == size);
+    if alpha.is_some() && !alpha_fits {
+        once!(warn, alpha = ?alpha.as_ref().map(|(_, s)| *s), window = ?size, "Streamline: the interface alpha has no frame without the interface beside it or does not match the window; not tagged (said once)");
+    }
+    let alpha = alpha.filter(|_| alpha_fits);
     let mut ui_tagged = false;
     let tagged = inputs.as_ref().is_some_and(|f| {
         let constants = f.constants(previous_sizes != sizes);
@@ -1293,12 +1324,20 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         } else {
             abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size))
         };
-        // Always four: on the stack, not allocated each present.
+        let mut alpha_texture = alpha.as_ref().map(|(texture, _)| abi::Resource::texture(texture.as_raw(), INPUT_STATE));
+        let alpha_tag = if let Some(texture) = alpha_texture.as_mut() {
+            once!(info, ?size, "Streamline: the interface alpha tagged (UI alpha)");
+            abi::ResourceTag::new(texture, abi::BUFFER_UI_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size))
+        } else {
+            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_UI_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size))
+        };
+        // Always five: on the stack, not allocated each present.
         let tags = [
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
             bare_tag,
             ui_tag,
+            alpha_tag,
         ];
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
@@ -1307,7 +1346,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
             return false;
         }
-        ui_tagged = ui_texture.is_some();
+        ui_tagged = ui_texture.is_some() || alpha_texture.is_some();
         once!(
             info,
             render = ?f.render,
@@ -1326,7 +1365,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     });
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_COLOR_AND_ALPHA]
+        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_COLOR_AND_ALPHA, abi::BUFFER_UI_ALPHA]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -1334,7 +1373,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
         // With the frame without the interface tagged alongside.
-        state.kept.push(Box::new((f.keep, hudless.map(|(texture, _)| texture), ui.map(|(texture, _)| texture))));
+        state.kept.push(Box::new((f.keep, hudless.map(|(texture, _)| texture), ui.map(|(texture, _)| texture), alpha.map(|(texture, _)| texture))));
         if state.kept.len() > 4 {
             state.kept.remove(0);
         }

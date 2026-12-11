@@ -512,9 +512,9 @@ fn hudless_reserve(target: &ID3D12Resource, shown: usize, render_target: bool, l
 pub(crate) fn submitted(id: u64) {
     if id != 0 { Ring::submit_hud(&HUD_RING, &SCENE_RING, id); }
 }
-pub(crate) fn submitted_hdr_scene(id: u64) { if id != 0 { lock(&SCENE_RING).submit_scene(id); } }
+pub(crate) fn submitted_hdr_scene(id: u64) { if id != 0 { lock(&SCENE_RING).submit_scene(id); crate::ui_alpha::submitted(id); } }
 pub(crate) fn cancel_hudless(id: u64) { if id != 0 && let Some(lid) = lock(&HUD_RING).cancel(id) { lock(&SCENE_RING).release_lease(lid); } }
-pub(crate) fn cancel_hdr_scene(id: u64) { if id != 0 { let _ = lock(&SCENE_RING).cancel(id); } }
+pub(crate) fn cancel_hdr_scene(id: u64) { if id != 0 { let _ = lock(&SCENE_RING).cancel(id); crate::ui_alpha::cancelled(id); } }
 
 /// At a present of host texture `shown`: it is one the title presents
 /// ([`SHOWN`]), and the first copy of it submitted since its last present,

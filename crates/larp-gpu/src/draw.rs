@@ -6559,6 +6559,23 @@ impl State {
         crate::hudless::finish_hdr_replay(list, replay, p);
     }
 
+    /// After the title's HDR interface composite: the same draw into the
+    /// interface's alpha (`crate::ui_alpha`), for DLSS-G's interface
+    /// recomposition. Its pipeline and target are ours, so the title's are
+    /// set again after it.
+    fn after_interface_composite(&mut self, list: &HostList, count: u32, instances: u32, from: u32, first_instance: u32) {
+        if self.depth != 0 { return; }
+        let &[target] = self.targets.as_slice() else { return };
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This).filter(|p| p.hudless == crate::hudless::PipelineKind::HdrInterfaceComposite) else { return };
+        let (Some(host), Some(texture)) = (crate::host::host(), crate::resource::host_resource(target as This)) else { return };
+        // SAFETY: an open list with the composite's state set.
+        let drawn = crate::ui_alpha::draw(host, list, texture, p, || unsafe { list.list.DrawInstanced(count, instances, from, first_instance) });
+        if drawn {
+            self.host_pipeline = 0;
+            self.targets_viewed(list);
+        }
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -6626,6 +6643,7 @@ impl State {
             self.note_views(list, false, None);
             if crate::hudless::wanted() && triangle {
                 self.after_shown_target(list, count, instances, from, first_instance);
+                self.after_interface_composite(list, count, instances, from, first_instance);
             }
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
