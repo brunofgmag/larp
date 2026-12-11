@@ -397,6 +397,8 @@
         "setting.people_texture_limit.label": "Textures personnages",
         "setting.pom_quality.about": "Qualité du Parallax Occlusion Mapping.",
         "setting.pom_quality.label": "Qualité POM",
+        "setting.ray_reconstruction.about": "Use DLSS to denoise ray-traced reflections and shadows. Requires nvngx_dlssd.dll. The title's spatial filters are configured at startup.",
+        "setting.ray_reconstruction.label": "Ray Reconstruction",
         "setting.reflection_quality.about": "Qualité des reflets.",
         "setting.reflection_quality.label": "Qualité reflets",
         "setting.reflex.about": "Démarre la logique de jeu au plus tard pour réduire la latence. Boost maintient l'horloge max (NVIDIA).",

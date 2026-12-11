@@ -85,6 +85,8 @@ pub(crate) enum Pool {
     FrameGen,
     /// The sharpening pass's copy of the upscaled picture (`crate::sharpen`).
     Sharpen,
+    /// Ray Reconstruction's guide textures (`crate::rr`).
+    RayReconstruction,
     /// Upload and staging memory the CPU fills for the card to read.
     Upload,
     /// Memory the card writes for the CPU to read: read-back buffers,
@@ -100,7 +102,7 @@ pub(crate) enum Pool {
 }
 
 /// Every pool, in [`Pool`]'s order.
-pub(crate) const POOLS: [Pool; 13] = [
+pub(crate) const POOLS: [Pool; 14] = [
     Pool::Streamed,
     Pool::Textures,
     Pool::Copies,
@@ -110,6 +112,7 @@ pub(crate) const POOLS: [Pool; 13] = [
     Pool::Bind,
     Pool::FrameGen,
     Pool::Sharpen,
+    Pool::RayReconstruction,
     Pool::Upload,
     Pool::ReadBack,
     Pool::Diagnostics,
@@ -130,6 +133,7 @@ impl Pool {
             Pool::Bind => ("pool.bind", "bind scratch, tables"),
             Pool::FrameGen => ("pool.frame_gen", "frame generation"),
             Pool::Sharpen => ("pool.sharpen", "sharpening"),
+            Pool::RayReconstruction => ("pool.ray_reconstruction", "ray reconstruction"),
             Pool::Upload => ("pool.upload", "upload, staging"),
             Pool::ReadBack => ("pool.read_back", "read-backs"),
             Pool::Diagnostics => ("pool.diagnostics", "diagnostics"),
