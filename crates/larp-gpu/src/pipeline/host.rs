@@ -719,12 +719,18 @@ impl HostPipeline {
             .map(|(&(s, _, quad), b)| translation(s, quad, b.lists))
             .collect::<Option<_>>()?;
         let mut samplers = Vec::new();
-        // Each stage's static samplers, for their places (`super::samplers`).
-        let mut sampled: Vec<&[larp_shader::emit::StaticSampler]> = Vec::new();
+        // Each stage's static samplers as the host is given them (at 16x
+        // with `LARP_ANISO_16`), for their places (`super::samplers`).
+        let mut sampled: Vec<Vec<larp_shader::emit::StaticSampler>> = Vec::new();
+        let promote_aniso_16 = crate::sampler::aniso_16_active();
         for (translated, &(_, visibility, _)) in picked.iter().zip(&stages) {
             let t = &translated.host;
-            sampled.push(&t.static_samplers);
-            for (n, s) in t.static_samplers.iter().enumerate() {
+            let statics: Vec<larp_shader::emit::StaticSampler> = t
+                .static_samplers
+                .iter()
+                .map(|s| crate::sampler::promote_static_sampler(s, promote_aniso_16))
+                .collect();
+            for (n, s) in statics.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
@@ -741,6 +747,7 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
+            sampled.push(statics);
         }
         // (Each stage keeps its root SRVs of table constant views within its share,
         // `larp_shader::emit::DirectConstant`; past 64 `bindings` read them through the lists,
@@ -762,6 +769,7 @@ impl HostPipeline {
         };
         // Where the driver keeps the static samplers: a part of the blobs'
         // names beside the root signature.
+        let sampled: Vec<&[larp_shader::emit::StaticSampler]> = sampled.iter().map(Vec::as_slice).collect();
         let places = super::samplers::places(&host.device, &sampled);
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some(), deny) {
             Ok(root) => root,
