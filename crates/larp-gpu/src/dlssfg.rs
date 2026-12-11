@@ -92,6 +92,7 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_TYPE};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
@@ -204,6 +205,28 @@ const NO_UPSCALER: &str =
 
 const NO_CAMERA_HOOK: &str = "no hook for this build (the title's viewport records): no camera";
 
+/// Why `generator` has no answer of [`prepare`]'s: the layer does not answer
+/// the title's upscaler. Where that is because the generator's own runtime
+/// is not there (no `fsr\` or `dlss\` folder, as with an UPDATE package
+/// extracted alone), that is what is said: it is what the user can mend.
+fn not_prepared(generator: Generator) -> String {
+    let upscaler = match generator {
+        Generator::Dlss => Some(crate::dlss::DLSS),
+        Generator::Fsr => Some(crate::dlss::FSR),
+        Generator::Ditto => Some(crate::dlss::DITTO),
+        Generator::Mvfg => None,
+    };
+    no_upscaler(upscaler.and_then(crate::dlss::why_missing))
+}
+
+/// [`not_prepared`]'s words, by why the generator's runtime is not there.
+fn no_upscaler(runtime: Option<&str>) -> String {
+    match runtime {
+        Some(why) => format!("its runtime is not there ({why}), so the layer does not answer the title's upscaler"),
+        None => NO_UPSCALER.to_owned(),
+    }
+}
+
 /// `generator` can generate in this run.
 fn can(generator: Generator) -> bool {
     GAVE_UP[generator.index()].get().is_none() && matches!(OFFERED[generator.index()].get(), Some(Ok(_)))
@@ -215,7 +238,7 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     if let Some(why) = GAVE_UP[generator.index()].get() {
         return Err(format!("given up for the rest of the run: {why}"));
     }
-    let raw = OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))?;
+    let raw = OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(not_prepared(generator)))?;
     Ok(match generator {
         Generator::Dlss => crate::mfg::effective_max_generated(raw).clamp(1, MOST_GENERATED),
         _ => raw,
@@ -569,7 +592,7 @@ fn dlssg_version() -> String {
 
 #[cfg(test)]
 mod dlssg_version_tests {
-    use super::{count_note, dlssg_version, dlssg_version_said, file_version, models_place};
+    use super::{NO_UPSCALER, count_note, dlssg_version, dlssg_version_said, file_version, models_place, no_upscaler};
 
     /// A `VS_FIXEDFILEINFO` up to its file version.
     fn fixed(structure: u32, version: [u16; 4]) -> Vec<u8> {
@@ -583,6 +606,15 @@ mod dlssg_version_tests {
         .into_iter()
         .flat_map(u32::to_le_bytes)
         .collect()
+    }
+
+    /// #4191: with no `fsr\` folder the menu said only that the layer does
+    /// not answer the title's upscaler, not that the runtime is missing.
+    #[test]
+    fn a_generator_not_prepared_says_why_its_runtime_is_not_there() {
+        let said = no_upscaler(Some("no fsr/amd_fidelityfx_loader_dx12.dll"));
+        assert!(said.starts_with("its runtime is not there (no fsr/amd_fidelityfx_loader_dx12.dll)"), "{said}");
+        assert_eq!(no_upscaler(None), NO_UPSCALER);
     }
 
     #[test]
@@ -1030,6 +1062,12 @@ impl View {
     /// one and at right angles, and its projection the one the dispatch
     /// names.
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        View::of_dispatch(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
+    }
+
+    /// [`View::of`], from what it reads of the dispatch: its two planes, its
+    /// field of view in radians and whether its depth is inverted.
+    fn of_dispatch(camera: &Camera, planes: [f32; 2], dispatch_fov: f32, depth_inverted: bool) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -1052,9 +1090,9 @@ impl View {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(dispatch_fov))) {
             return None;
         }
         let to_world = [
@@ -1073,7 +1111,7 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
+        let (a, b) = if depth_inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))
@@ -1142,6 +1180,7 @@ struct Made {
     generator: Generator,
     /// The pictures' width, height and format.
     picture: (u32, u32, i32),
+    color_space: i32,
     render: [u32; 2],
     /// FSR's creation flags ([`crate::fsrfg::flags`]); 0 for DLSS.
     flags: u32,
@@ -1648,9 +1687,30 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
             render = format_args!("{}x{}", render[0], render[1]),
             "DLSS frame generation: the feature could not be made; the title's frames are presented as they are"
         );
+        if refused_at_any_size(result) {
+            give_up(
+                Generator::Dlss,
+                format_args!("NGX would not make the feature ({})", result_text(result)),
+                || {
+                    to_try(
+                        Generator::Dlss,
+                        crate::dlss::model_folder().is_some(),
+                        dlssg_version,
+                    )
+                },
+            );
+        }
         return None;
     }
     Some(NgxFeature { handle: handle as usize, params: params as usize })
+}
+
+/// Whether NGX's `result` for making the frame generation feature says this
+/// system cannot run it at any size or format (`FeatureNotSupported`,
+/// `FeatureNotFound`): then it is given up for the run, where other refusals
+/// are kept for the pictures they were for, as other ones may be made.
+fn refused_at_any_size(result: u32) -> bool {
+    matches!(result, 0xBAD0_0001 | 0xBAD0_0004)
 }
 
 /// What one of NGX's evaluations is told, besides its index.
@@ -1663,6 +1723,7 @@ struct Evaluation<'a> {
     earlier_to_clip: [[f32; 4]; 4],
     reset: bool,
     count: u32,
+    color_space: DXGI_COLOR_SPACE_TYPE,
     /// The colour without the interface (`crate::hudless`), read as
     /// `DLSSG.HUDLess`; none: the input stays empty.
     hudless: Option<&'a ID3D12Resource>,
@@ -1723,7 +1784,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_f32(c"DLSSG.CameraFar", view.far);
     map.set_f32(c"DLSSG.CameraFOV", view.fov);
     map.set_f32(c"DLSSG.CameraAspectRatio", view.aspect);
-    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0));
+    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(color_buffers_hdr(DXGI_FORMAT(e.pictures.made_for.2), e.color_space)));
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
@@ -1747,6 +1808,10 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     unsafe { (ngx.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) }
 }
 
+pub(crate) fn color_buffers_hdr(format: DXGI_FORMAT, color_space: DXGI_COLOR_SPACE_TYPE) -> bool {
+    (format == DXGI_FORMAT_R16G16B16A16_FLOAT && color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) || crate::hdr::is_hdr10_pq(format, color_space)
+}
+
 /// Why a generation failed where NGX's evaluation returned the failure
 /// `result`.
 fn evaluation_failure(result: u32) -> String {
@@ -1760,6 +1825,15 @@ fn a_failed_evaluation_names_its_result() {
         evaluation_failure(0xBAD0_0005)
             .starts_with("an evaluation returned 0xbad00005 (InvalidParameter: ")
     );
+}
+
+#[cfg(test)]
+#[test]
+fn dlssg_color_buffers_hdr_pairs_format_and_color_space() {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 as PQ, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 as G22, DXGI_FORMAT_R8G8B8A8_UNORM as F8, DXGI_FORMAT_R10G10B10A2_UNORM as F10, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 as G10};
+    for (f, cs, exp) in [(F8, PQ, false), (F10, G22, false), (F10, G10, false), (F10, PQ, true), (DXGI_FORMAT_R16G16B16A16_FLOAT, G10, true), (DXGI_FORMAT_R16G16B16A16_FLOAT, G22, false)] {
+        assert_eq!(color_buffers_hdr(f, cs), exp);
+    }
 }
 
 /// A plane the title lays over its picture (a title texture's host copy)
@@ -1838,8 +1912,27 @@ fn to_try(
 #[cfg(test)]
 mod give_up_tests {
     use super::{
-        FAILURES_TO_GIVE_UP, Generator, failures_in_a_row, give_up_line, gives_up, to_try,
+        FAILURES_TO_GIVE_UP, Generator, failures_in_a_row, give_up_line, gives_up,
+        refused_at_any_size, result_text, to_try,
     };
+
+    #[test]
+    fn dlss_is_given_up_only_where_ngx_refuses_the_feature_at_any_size() {
+        for (result, name) in [
+            (0xBAD0_0001, "FeatureNotSupported"),
+            (0xBAD0_0004, "FeatureNotFound"),
+        ] {
+            assert!(refused_at_any_size(result), "{name}");
+            assert!(
+                result_text(result).contains(&format!("({name}: ")),
+                "{name}"
+            );
+        }
+        // A success, and refusals of a picture's size, format or memory.
+        for result in [0x1, 0xBAD0_0000, 0xBAD0_0005, 0xBAD0_000D, 0xBAD0_000E] {
+            assert!(!refused_at_any_size(result), "{}", result_text(result));
+        }
+    }
 
     #[test]
     fn a_generator_is_given_up_at_the_eighth_failure_in_a_row() {
@@ -2028,7 +2121,8 @@ pub(crate) fn present(
     // since its last present, if any, is it (`crate::hudless`). Consumed
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
-    let hudless = crate::hudless::presented(&shown.texture);
+    let color_space = crate::hdr::swap_chain_color_space();
+    let (hudless, hudless_missing) = crate::hudless::presented(&shown.texture, format, color_space);
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
@@ -2067,7 +2161,7 @@ pub(crate) fn present(
         p.earlier = None;
         false
     };
-    if plain {
+    if plain || (over.is_empty() && hudless_missing) {
         return aside(p, &STEPPED_ASIDE);
     }
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
@@ -2106,6 +2200,7 @@ pub(crate) fn present(
     let wanted = Made {
         generator,
         picture,
+        color_space: color_space.0,
         render: inputs.render,
         flags: match generator {
             Generator::Dlss | Generator::Mvfg => 0,
@@ -2194,6 +2289,7 @@ pub(crate) fn present(
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
                             reset,
                             count: each,
+                            color_space,
                             hudless: hudless.as_ref(),
                         };
                         for index in 1..=each {
@@ -2338,6 +2434,7 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    crate::host::frames_generated();
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     p.show(host, Shown::Generated(0));
@@ -2520,6 +2617,9 @@ pub(crate) struct ForStreamline {
     pub render: [u32; 2],
     pub vectors_size: [u32; 2],
     projection: StreamlineProjection,
+    /// The title's camera of the frame and of the frame before it, when the
+    /// viewport record is the camera of the dispatch (#3838).
+    camera: Option<StreamlineCamera>,
     jitter: [f32; 2],
     vectors_scale: [f32; 2],
     reset: bool,
@@ -2527,6 +2627,104 @@ pub(crate) struct ForStreamline {
     vectors_jittered: bool,
     /// Held until a later present (the copies the tags name).
     pub keep: Box<dyn std::any::Any + Send>,
+}
+
+/// The title's camera of a frame given to Streamline, and of the frame given
+/// before it (`None`: none was, or that one had no camera).
+#[derive(Clone, Copy)]
+struct StreamlineCamera {
+    view: View,
+    earlier: Option<View>,
+}
+
+/// The camera of the last frame given to Streamline: `None` when the present
+/// before had no usable frame, `Some(None)` when its frame had no camera.
+static SL_EARLIER: Mutex<Option<Option<View>>> = Mutex::new(None);
+
+/// `LARP_SLFG_NO_CAMERA=1`: Streamline's frame generation is given identity
+/// clip-to-clip transforms and a camera at the origin, as from #590 to
+/// v1.3.0-rc.1, whatever the title's camera is.
+fn streamline_without_camera() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_SLFG_NO_CAMERA");
+        if on {
+            tracing::info!("Streamline: the title's camera is not given to frame generation (LARP_SLFG_NO_CAMERA)");
+        }
+        on
+    })
+}
+
+/// The camera to give Streamline for a frame whose view is `now`, after a
+/// frame whose camera was `previous` (see [`SL_EARLIER`]); and whether the
+/// history must start anew: the first frame, or a change between the title's
+/// camera and none.
+fn streamline_camera(previous: Option<Option<View>>, now: Option<View>) -> (Option<StreamlineCamera>, bool) {
+    let anew = previous.map(|earlier| earlier.is_some()) != Some(now.is_some());
+    (now.map(|view| StreamlineCamera { view, earlier: previous.flatten() }), anew)
+}
+
+/// The camera part of Streamline's constants: the projection and its
+/// inverse, the two clip-to-clip transforms, the camera in the world, and
+/// near, far, field of view and aspect.
+struct StreamlineCameraConstants {
+    to_clip: [[f32; 4]; 4],
+    from_clip: [[f32; 4]; 4],
+    clip_to_prev_clip: [[f32; 4]; 4],
+    prev_clip_to_clip: [[f32; 4]; 4],
+    /// Right, up, forward and position.
+    axes: [[f32; 3]; 4],
+    near: f32,
+    far: f32,
+    fov: f32,
+    aspect: f32,
+}
+
+const IDENTITY: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
+impl StreamlineCameraConstants {
+    /// With the title's camera: its projection and place in the world, and
+    /// the transforms between its clip space and the earlier frame's, as
+    /// larp's own DLSS frame generation gives NGX (`evaluate`). The title's
+    /// vectors include the camera's motion; DLSS-G still reprojects depth
+    /// with these, and with identities here every moving camera made what
+    /// stands still on screen (a driven car) flicker (#3838). Without a
+    /// camera, or without an earlier one: the dispatch's projection and
+    /// identities.
+    fn of(camera: Option<&StreamlineCamera>, projection: &StreamlineProjection) -> Self {
+        let fallback = Self {
+            to_clip: projection.to_clip,
+            from_clip: projection.from_clip,
+            clip_to_prev_clip: IDENTITY,
+            prev_clip_to_clip: IDENTITY,
+            axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]],
+            near: projection.near,
+            far: projection.far,
+            fov: projection.fov,
+            aspect: projection.aspect,
+        };
+        let Some(camera) = camera else { return fallback };
+        let view = &camera.view;
+        let earlier = camera.earlier.as_ref().unwrap_or(view);
+        let with_camera = Self {
+            to_clip: single(&view.to_clip),
+            from_clip: single(&view.from_clip),
+            clip_to_prev_clip: single(&view.clip_to_clip_of(earlier)),
+            prev_clip_to_clip: single(&earlier.clip_to_clip_of(view)),
+            axes: view.axes(),
+            near: view.near,
+            far: view.far,
+            fov: view.fov,
+            aspect: view.aspect,
+        };
+        let finite = [with_camera.to_clip, with_camera.from_clip, with_camera.clip_to_prev_clip, with_camera.prev_clip_to_clip]
+            .iter()
+            .flatten()
+            .flatten()
+            .chain(with_camera.axes.iter().flatten())
+            .all(|v| v.is_finite());
+        if finite { with_camera } else { fallback }
+    }
 }
 
 struct StreamlineProjection {
@@ -2612,6 +2810,15 @@ fn streamline_projection_rejects_invalid_inputs() {
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Consume the frame even with generation off.
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
+    let frame = streamline_frame(enabled);
+    if frame.is_none() {
+        // No frame given: the next one has no earlier camera.
+        *held(&SL_EARLIER) = None;
+    }
+    frame
+}
+
+fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
     let inputs = held(&SUBMITTED).take()?;
     if !enabled {
         return None;
@@ -2628,6 +2835,8 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         NO_CAMERA.fetch_add(1, Relaxed);
         return None;
     };
+    let view = if streamline_without_camera() { None } else { inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) };
+    let (camera, anew) = streamline_camera(held(&SL_EARLIER).replace(view), view);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     Some(ForStreamline {
         depth: inputs.copies.depth.clone(),
@@ -2635,9 +2844,10 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         render: inputs.render,
         vectors_size: inputs.vectors_size,
         projection,
+        camera,
         jitter: inputs.jitter,
         vectors_scale: inputs.vectors_scale,
-        reset: inputs.reset,
+        reset: inputs.reset || anew,
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
         keep: Box::new(inputs.copies.clone()),
@@ -2645,30 +2855,38 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
 }
 
 impl ForStreamline {
-    /// Leave camera motion to the title's vectors, as in Darner. Using the
-    /// title's clip-to-clip transforms here produced ghosting on object edges.
+    /// Whether the frame's constants are of the title's camera (else of the
+    /// dispatch's projection alone, with identity clip-to-clip transforms).
+    pub(crate) fn has_camera(&self) -> bool {
+        self.camera.is_some()
+    }
+
+    /// Streamline's common constants of the frame. The title's vectors
+    /// include the camera's motion (`camera_motion_included`); the camera
+    /// itself is the title's when there is one ([`StreamlineCameraConstants::of`]).
     pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
         use crate::slfg::abi;
         let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
-        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let camera = StreamlineCameraConstants::of(self.camera.as_ref(), &self.projection);
+        let [right, up, forward, at] = camera.axes;
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
-            camera_view_to_clip: self.projection.to_clip,
-            clip_to_camera_view: self.projection.from_clip,
-            clip_to_lens_clip: identity,
-            clip_to_prev_clip: identity,
-            prev_clip_to_clip: identity,
+            camera_view_to_clip: camera.to_clip,
+            clip_to_camera_view: camera.from_clip,
+            clip_to_lens_clip: IDENTITY,
+            clip_to_prev_clip: camera.clip_to_prev_clip,
+            prev_clip_to_clip: camera.prev_clip_to_clip,
             jitter_offset: self.jitter,
             mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i] as f32),
             camera_pinhole_offset: [0.0, 0.0],
-            camera_pos: [0.0, 0.0, 0.0],
-            camera_up: [0.0, 1.0, 0.0],
-            camera_right: [1.0, 0.0, 0.0],
-            camera_fwd: [0.0, 0.0, 1.0],
-            camera_near: self.projection.near,
-            camera_far: self.projection.far,
-            camera_fov: self.projection.fov,
-            camera_aspect_ratio: self.projection.aspect,
+            camera_pos: at,
+            camera_up: up,
+            camera_right: right,
+            camera_fwd: forward,
+            camera_near: camera.near,
+            camera_far: camera.far,
+            camera_fov: camera.fov,
+            camera_aspect_ratio: camera.aspect,
             motion_vectors_invalid_value: 0.0,
             depth_inverted: abi::boolean(self.depth_inverted),
             camera_motion_included: abi::TRUE,
@@ -2679,6 +2897,118 @@ impl ForStreamline {
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
             min_relative_linear_depth_object_separation: 40.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod streamline_camera_tests {
+    use super::{Camera, IDENTITY, StreamlineCameraConstants, StreamlineProjection, View, streamline_camera};
+
+    const NEAR: f32 = 0.2;
+    const FAR: f32 = 900.0;
+    const FOV_DEGREES: f32 = 60.0;
+
+    /// A camera at `at`, turned by `yaw` radians about its up axis; the
+    /// dispatch's depth inverted (its two planes swapped), as the title's.
+    fn view(at: [f32; 3], yaw: f32) -> View {
+        let (s, c) = yaw.sin_cos();
+        let camera = Camera {
+            matrix: [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [at[0], at[1], at[2], 1.0]],
+            near: NEAR,
+            far: FAR,
+            fov_degrees: FOV_DEGREES,
+            aspect: 16.0 / 9.0,
+        };
+        View::of_dispatch(&camera, [FAR, NEAR], FOV_DEGREES.to_radians(), true).expect("a camera")
+    }
+
+    fn projection() -> StreamlineProjection {
+        StreamlineProjection::new([FAR, NEAR], FOV_DEGREES.to_radians(), [1280, 720], true).unwrap()
+    }
+
+    /// A point of the world in a view's clip space, divided.
+    fn seen(view: &View, point: [f64; 3]) -> [f64; 3] {
+        let p = [point[0], point[1], point[2], 1.0];
+        let through = |m: &[[f64; 4]; 4], v: [f64; 4]| [0, 1, 2, 3].map(|j| (0..4).map(|k| v[k] * m[k][j]).sum::<f64>());
+        let clip = through(&view.to_clip, through(&view.from_world, p));
+        [clip[0] / clip[3], clip[1] / clip[3], clip[2] / clip[3]]
+    }
+
+    fn through(m: &[[f32; 4]; 4], v: [f64; 3]) -> [f64; 3] {
+        let p = [v[0], v[1], v[2], 1.0];
+        let out = [0, 1, 2, 3].map(|j| (0..4).map(|k| p[k] * f64::from(m[k][j])).sum::<f64>());
+        [out[0] / out[3], out[1] / out[3], out[2] / out[3]]
+    }
+
+    #[test]
+    fn a_moving_camera_gives_streamline_the_transform_between_its_two_frames() {
+        // #3838: a point at rest in the world, seen by a camera that moved
+        // and turned between two frames.
+        let (earlier, now) = (view([10.0, 2.0, 5.0], 0.10), view([10.6, 2.0, 4.1], 0.14));
+        let (camera, anew) = streamline_camera(Some(Some(earlier)), Some(now));
+        assert!(!anew);
+        let constants = StreamlineCameraConstants::of(camera.as_ref(), &projection());
+        assert_ne!(constants.clip_to_prev_clip, IDENTITY);
+        let point = [12.0, 3.0, -20.0];
+        let (was, is) = (seen(&earlier, point), seen(&now, point));
+        assert!(is[0].abs() < 1.0 && is[1].abs() < 1.0 && (0.0..1.0).contains(&is[2]), "the point is in view: {is:?}");
+        assert!((was[0] - is[0]).abs() > 0.01, "the point moved on screen");
+        for (got, want) in through(&constants.clip_to_prev_clip, is).into_iter().zip(was) {
+            assert!((got - want).abs() < 1e-3, "clip to earlier clip: {got} for {want}");
+        }
+        for (got, want) in through(&constants.prev_clip_to_clip, was).into_iter().zip(is) {
+            assert!((got - want).abs() < 1e-3, "earlier clip to clip: {got} for {want}");
+        }
+        // The camera in the world, looking down its negative third axis.
+        let [right, up, forward, at] = constants.axes;
+        assert_eq!(at, [10.6, 2.0, 4.1]);
+        assert_eq!(up, [0.0, 1.0, 0.0]);
+        assert!((right[0] - 0.14f32.cos()).abs() < 1e-6 && (forward[2] + 0.14f32.cos()).abs() < 1e-6);
+        assert_eq!(constants.to_clip[2][3], -1.0);
+        assert_eq!((constants.near, constants.far), (NEAR, FAR));
+    }
+
+    #[test]
+    fn a_camera_at_rest_gives_streamline_identities() {
+        let now = view([1.0, 2.0, 3.0], 0.5);
+        let (camera, anew) = streamline_camera(Some(Some(now)), Some(now));
+        assert!(!anew);
+        let constants = StreamlineCameraConstants::of(camera.as_ref(), &projection());
+        for (row, identity) in constants.clip_to_prev_clip.iter().zip(IDENTITY) {
+            for (got, want) in row.iter().zip(identity) {
+                assert!((got - want).abs() < 1e-4, "{:?}", constants.clip_to_prev_clip);
+            }
+        }
+    }
+
+    #[test]
+    fn streamline_history_starts_anew_when_the_camera_comes_or_goes() {
+        let now = view([0.0, 0.0, 0.0], 0.0);
+        // The first frame after none: no earlier camera, identities, anew.
+        let (camera, anew) = streamline_camera(None, Some(now));
+        assert!(anew && camera.is_some_and(|c| c.earlier.is_none()));
+        let constants = StreamlineCameraConstants::of(camera.as_ref(), &projection());
+        assert_eq!(constants.clip_to_prev_clip, IDENTITY);
+        assert_eq!(constants.prev_clip_to_clip, IDENTITY);
+        // The camera comes, and goes.
+        let (camera, anew) = streamline_camera(Some(None), Some(now));
+        assert!(anew && camera.is_some_and(|c| c.earlier.is_none()));
+        let (camera, anew) = streamline_camera(Some(Some(now)), None);
+        assert!(anew && camera.is_none());
+        // No camera on either frame: as before, nothing anew.
+        let (camera, anew) = streamline_camera(Some(None), None);
+        assert!(!anew && camera.is_none());
+    }
+
+    #[test]
+    fn streamline_without_a_camera_gets_the_dispatch_projection_and_identities() {
+        let projection = projection();
+        let constants = StreamlineCameraConstants::of(None, &projection);
+        assert_eq!(constants.clip_to_prev_clip, IDENTITY);
+        assert_eq!(constants.prev_clip_to_clip, IDENTITY);
+        assert_eq!(constants.to_clip, projection.to_clip);
+        assert_eq!(constants.from_clip, projection.from_clip);
+        assert_eq!(constants.axes, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]]);
     }
 }
 

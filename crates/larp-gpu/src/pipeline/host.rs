@@ -348,7 +348,9 @@ impl GraphicsState {
                     e.AlignedByteOffset
                 };
                 let bytes = crate::resource::element(format).map_or(0, |(b, _)| b as u32);
-                next[slot] = offset + bytes;
+                // Saturating: a catalog record can name an offset near
+                // u32::MAX, which wrapped (or panicked in debug) here.
+                next[slot] = offset.saturating_add(bytes);
                 Input {
                     slot: slot as u32,
                     offset,
@@ -583,6 +585,8 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Classification for `crate::hudless` so the hot draw path checks a single byte.
+    pub(crate) hudless: crate::hudless::PipelineKind,
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -897,6 +901,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                hudless: crate::hudless::PipelineKind::Other,
             });
         }
         let Some(g) = g else {
@@ -954,6 +959,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                hudless: crate::hudless::PipelineKind::Other,
             });
         }
 
@@ -1066,6 +1072,7 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
+        let hudless = crate::hudless::classify(&bound);
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -1080,6 +1087,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            hudless,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

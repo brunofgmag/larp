@@ -2043,6 +2043,11 @@ impl Sent {
         }
     }
 
+    fn current_constants(&self, compute: bool, param: u32) -> Option<&[u32]> {
+        let had = self.had[usize::from(compute)].get(param as usize)?;
+        (had.kind == Arg::Constants as u8).then_some(had.words.as_slice())
+    }
+
     fn at(&mut self, compute: bool, param: u32) -> &mut Had {
         let had = &mut self.had[usize::from(compute)];
         if had.len() <= param as usize {
@@ -2152,6 +2157,57 @@ fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
     first..new.len() - tail
 }
 #[cfg(test)]
+mod names_the_same_tests {
+    use super::{OWED, names_the_same, sized_for};
+    use crate::tablefill::{CBV, CLASS_SHIFT, SRV, UAV};
+
+    fn entry(k: u32, class: u32) -> u32 {
+        k | class << CLASS_SHIFT
+    }
+
+    #[test]
+    fn the_same_entries_with_a_record_each_carry() {
+        let now = [entry(0, SRV), entry(1, SRV), entry(4, UAV), entry(7, CBV)];
+        // (The list before keeps its entries' other bits: they are not the shape.)
+        let before =
+            [entry(0, SRV) | OWED, entry(1, SRV), entry(4, UAV) | 1 << 30, entry(7, CBV)];
+        assert!(names_the_same(&now, &before, 4));
+        assert!(names_the_same(&[], &[], 0));
+    }
+
+    #[test]
+    fn another_index_class_or_length_does_not_carry() {
+        let now = [entry(0, SRV), entry(1, SRV)];
+        assert!(!names_the_same(&now, &[entry(0, SRV), entry(2, SRV)], 2));
+        assert!(!names_the_same(&now, &[entry(0, SRV), entry(1, UAV)], 2));
+        assert!(!names_the_same(&now, &[entry(0, SRV)], 2));
+    }
+
+    /// Issue 3844: seven entries and seven before them, with six records,
+    /// was built from the list before and wrote a seventh record.
+    #[test]
+    fn a_list_before_short_of_records_does_not_carry() {
+        let now: Vec<u32> = (0..7).map(|k| entry(k, SRV)).collect();
+        assert!(!names_the_same(&now, &now, 6));
+        assert!(!names_the_same(&now, &now, 8));
+        assert!(names_the_same(&now, &now, 7));
+    }
+
+    /// The words and the places are read and written by an entry's index
+    /// in the same build: a list before whose sizes are not a whole build's
+    /// for the table does not carry either.
+    #[test]
+    fn words_or_places_of_another_size_do_not_carry() {
+        assert!(sized_for(7, 7, 7));
+        assert!(sized_for(0, 1, 1));
+        assert!(!sized_for(7, 6, 6));
+        assert!(!sized_for(7, 8, 8));
+        assert!(!sized_for(7, 7, 6));
+        assert!(!sized_for(0, 0, 0));
+    }
+}
+
+#[cfg(test)]
 mod constant_span_tests {
     use super::{State, constant_span};
 
@@ -2237,6 +2293,39 @@ macro_rules! once {
 /// buffer for a huge draw.
 fn rects_scratch_len(rects: u64, factor: u64, stride: u64) -> Option<u64> {
     rects.checked_mul(factor)?.checked_mul(stride)
+}
+
+/// Whether a list can be built from the list before it ([`State::stand`]):
+/// the layout, read now, names the same entries in the same order (each
+/// its index and class), and the list before holds a record for each. The
+/// last is the list's own invariant, and a list that breaks it is built
+/// whole: a build from it would read and write records it does not have.
+fn names_the_same(entries: &[u32], before: &[u32], records: usize) -> bool {
+    const SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_SHIFT;
+    entries.len() == before.len()
+        && records == entries.len()
+        && entries.iter().zip(before).all(|(e, old)| (e ^ old) & SHAPE == 0)
+}
+
+/// Whether the words of the list before, and the places of their entries,
+/// are sized as a whole build sizes them for a table of `count` slots (a
+/// word and a place for each slot, one of each for an empty table). A build
+/// from the list before reads and writes both by an entry's index, so a
+/// list whose sizes are others is built whole, as one short of records is.
+fn sized_for(count: u32, words: usize, at: usize) -> bool {
+    words == count.max(1) as usize && at == words
+}
+
+/// Whether the vertex range `[first, first + count)` fits a buffer of `size`
+/// bytes at `stride` bytes per vertex. The sum is taken in u64: added in u32,
+/// `first + count` wraps, and a wrapped range would hand the GPU a tiny
+/// vertex span for a huge draw.
+fn vertices_fit(first: u32, count: u32, stride: u64, size: u64) -> bool {
+    let last = u64::from(first) + u64::from(count);
+    match last.checked_mul(stride) {
+        Some(len) => len <= size,
+        None => false,
+    }
 }
 
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
@@ -2956,9 +3045,14 @@ impl State {
     ) -> u32 {
         use larp_shader::emit::{
             USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+            USER_ZERO,
         };
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
+            return 0;
+        }
+        // Added to the row of every other user-data read (`USER_ZERO`).
+        if kind == USER_ZERO {
             return 0;
         }
         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).
@@ -5559,11 +5653,25 @@ impl State {
             built.entries.clear();
             built.bytes.clear();
             let count = tablefill::entries(described, &mut built.entries)?;
-            const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
+            if from_before
+                && built.entries.len() == built.before.len()
+                && (built.records.len() != built.entries.len()
+                    || !sized_for(count, built.words.len(), built.at.len()))
+            {
+                // (Issue 3844: such a build wrote a record past the end.)
+                once!(
+                    entries = built.entries.len(),
+                    records = built.records.len(),
+                    words = built.words.len(),
+                    at = built.at.len(),
+                    count,
+                    "descriptor tables: the list before is short of a record, a word or a place for some entry; built whole (said once)"
+                );
+            }
             let from_before = from_before
                 && count == built.count
-                && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+                && names_the_same(&built.entries, &built.before, built.records.len())
+                && sized_for(count, built.words.len(), built.at.len());
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -6397,6 +6505,60 @@ impl State {
         crate::hudless::before_target_draw(list, target as This, p, triangle);
     }
 
+    /// Replays `HDR_DISPLAY_OUTPUT` into an `ALLOW_RENDER_TARGET` HUDless texture with `t257` swapped to the clean HDR scene snapshot.
+    fn after_shown_target(&mut self, list: &HostList, count: u32, instances: u32, from: u32, first_instance: u32) {
+        if self.depth != 0 || self.heaps[0] == 0 { return; }
+        let &[target] = self.targets.as_slice() else { return };
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This).filter(|p| p.hudless == crate::hudless::PipelineKind::HdrDisplayOutput) else { return };
+        let slot = crate::hudless::HDR_SCENE_TABLE_SLOT;
+        let Some(&Root::Table(table)) = self.roots_ref(false).get(usize::from(slot)) else { return };
+        let Some((src_tex, srv_format, srv_mapping)) = table.checked_add(crate::hudless::HDR_SCENE_TABLE_INDEX as u64 * 32).and_then(crate::descriptor::view).and_then(|v| crate::descriptor::host::hdr_scene_source(&v)) else { return };
+        let (Some(host), Some(ps_stage)) = (crate::host::host(), p.stages.iter().find(|s| s.shader.stage == "pixel")) else { return };
+        let Some(tables_param) = ps_stage.root_srvs.iter().find(|&&(s, _)| s == larp_shader::emit::SLOT_TABLES).map(|&(_, param)| param) else { return };
+        let (Some((ud_param, ud_dwords)), Some(ud_entry)) = (ps_stage.user_data, ps_stage.translated().host.user_data.iter().find(|u| u.root == RootType::Table && u.slot == slot)) else { return };
+        let Some(ud_base) = self.sent.current_constants(false, ud_param).filter(|b| b.len() == ud_dwords as usize && (ud_entry.index as usize) < b.len()) else { return };
+        let (mut ud_values, heap) = (ud_base.to_vec(), crate::descriptor::heap(self.heaps[0] as This));
+        let (Some(host_heap), heap_key) = (heap.host(), std::ptr::from_ref(heap) as usize) else { return };
+        let at = match self.table_slots[0].get(usize::from(slot)).filter(|s| s.table == table).map(|s| s.described) {
+            Some(Described::Transient(_)) => At::Slot(slot), Some(Described::Persistent(i)) => At::Persistent(i), _ => return,
+        };
+        let Some(table_plan) = ps_stage.plan.tables.iter().find(|tp| tp.slot == slot) else { return };
+        let Some(replay) = crate::hudless::begin_hdr_replay(list, target as This, &src_tex) else { return };
+        let (base_words, viewed): (Vec<u32>, Vec<(u32, ResourceType)>) = {
+            let built = self.built_ref(false, at);
+            let viewed = built.bytes.iter().filter(|&&k| {
+                let ku = usize::from(k);
+                ku != crate::hudless::HDR_SCENE_TABLE_INDEX && (table_plan.every_slot || table_plan.slot_bits.get(ku / 64).is_some_and(|w| w & (1 << (ku % 64)) != 0)) && table_plan.named.get(ku).is_some_and(Option::is_some)
+            }).filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))).collect();
+            (built.words.clone(), viewed)
+        };
+        let Some(srv_slot) = self.single(heap_key, host_heap) else { return };
+        host_heap.texture2d_srv_at(srv_slot, &replay.scene, srv_format, srv_mapping);
+        let mut patched_words = crate::hudless::patch_hdr_table_words(&base_words, table_plan.named.len(), host_heap.title_null(), srv_slot);
+        for (k, kind) in viewed {
+            let Some(word) = self.view_entry(list, host_heap, heap_key, table + u64::from(k) * 32, kind) else { return };
+            if let Some(w) = patched_words.get_mut(k as usize) { *w = word; }
+        }
+        let Some((chunk, offset)) = self.put(list, heap_key, host_heap, &patched_words) else { return };
+        let Some(&tables_view) = self.list_views.get(&(heap_key, chunk)) else { return };
+        ud_values[ud_entry.index as usize] = (offset * 8) as u32;
+        crate::cardzones::own(list, crate::hudless::CARD_COPY);
+        // SAFETY: an open list with `HDR_DISPLAY_OUTPUT`'s state still bound; `replay.output` transitions `COPY_DEST -> RENDER_TARGET -> COPY_DEST`.
+        unsafe {
+            self.sent.constants(list, false, ud_param, &ud_values);
+            self.sent.set(list, false, tables_param, Arg::Table, host_heap.gpu_handle(tables_view).ptr);
+            list.list.ResourceBarrier(&[crate::host::transition(&replay.output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            let rtv = host.rtv(0, Some(&replay.output), None);
+            list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+        }
+        crate::query::outside(list, || unsafe { list.list.DrawInstanced(count, instances, from, first_instance) });
+        unsafe { list.list.ResourceBarrier(&[crate::host::transition(&replay.output, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]) };
+        self.targets_viewed(list);
+        list.keep(&replay.output);
+        list.keep(&replay.scene);
+        crate::hudless::finish_hdr_replay(list, replay, p);
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -6410,8 +6572,9 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        let triangle = vertices == 3 && instances == 1;
         if crate::hudless::wanted() {
-            self.before_shown_target(list, vertices == 3 && instances == 1);
+            self.before_shown_target(list, triangle);
         }
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
@@ -6461,6 +6624,9 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
+            if crate::hudless::wanted() && triangle {
+                self.after_shown_target(list, count, instances, from, first_instance);
+            }
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         self.queried(list, ran);
@@ -6635,7 +6801,7 @@ impl State {
             }
             if v.address == 0
                 || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
+                || !vertices_fit(first, count, stride, u64::from(v.size))
                 || crate::shadow::find(from, vertex_len).is_none()
             {
                 once!(slot, "rectangles: vertices outside their buffer, not drawn");
@@ -7925,6 +8091,28 @@ mod tests {
         assert_ne!(u64::from(scratch as u32), scratch, "the truncation is lossy");
         // The guard's condition refuses this draw.
         assert!(scratch > u64::from(u32::MAX));
+    }
+
+    /// The range guard's `first + count` is added in u32: a near-max `first`
+    /// plus a small `count` wraps to a small range, so the guard passes and
+    /// the GPU is handed a tiny vertex span for a draw whose vertices are at
+    /// the end of the buffer. The helper must add in u64 and refuse.
+    #[test]
+    fn rectangles_vertices_fit_refuses_wrapping_range() {
+        // Pre-fix, `first + count` wraps to 0x10, `0x10 * 4 = 64 <= 4096`,
+        // so the u32 sum passed the guard.
+        let (first, count, stride, size) = (0xFFFF_FFF0u32, 0x20u32, 4u64, 4096u64);
+        assert_eq!(
+            u64::from(first.wrapping_add(count)) * stride,
+            64,
+            "the pre-fix wrapped product must fit the buffer"
+        );
+        assert!(
+            !vertices_fit(first, count, stride, size),
+            "a range that wraps in u32 must be refused, not drawn"
+        );
+        // A well-formed draw keeps passing: no behavior change in range.
+        assert!(vertices_fit(100, 300, 16, 6400));
     }
 
     #[test]
