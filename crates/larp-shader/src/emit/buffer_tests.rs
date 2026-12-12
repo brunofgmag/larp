@@ -758,6 +758,7 @@ pub(super) mod gpu {
     /// change.
     #[test]
     fn a_test_null_slot_stays_on_its_thread() {
+        let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
         let _null = NullSlot::set(NULL_SLOT);
         assert_eq!(super::super::view_title_limit(), NULL_SLOT);
         let beside = std::thread::spawn(super::super::view_title_limit).join().unwrap();
@@ -2853,7 +2854,7 @@ pub(super) mod gpu {
                 [
                     ("load", 0xf5be_bbb3_f6a2_8aad),
                     ("atomic", 0xcd66_2e81_1a2f_cb1c),
-                    ("tbuffer format load", 0x0f02_35f3_b1ad_f3b9),
+                    ("tbuffer format load", 0x4067_f8b7_1629_73f1),
                 ],
             ),
             (
@@ -2861,7 +2862,7 @@ pub(super) mod gpu {
                 [
                     ("load", 0xf5be_bbb3_f6a2_8aad),
                     ("atomic", 0xcd66_2e81_1a2f_cb1c),
-                    ("tbuffer format load", 0x0f02_35f3_b1ad_f3b9),
+                    ("tbuffer format load", 0x4067_f8b7_1629_73f1),
                 ],
             ),
         ];
@@ -2918,7 +2919,25 @@ pub(super) mod gpu {
             view: held,
         };
         let readback = mubuf(0x0C, 0, 0, 8, false, 64);
-        let programs: [(&str, Vec<u32>, Typed, u32); 3] = [
+        let typed = |view| Typed {
+            slot: 1,
+            format: DXGI_FORMAT_R16G16B16A16_UINT,
+            stride: 8 | super::super::VIEW_INTEGER,
+            view,
+        };
+        let programs: [(&str, Vec<u32>, Typed, u32); 5] = [
+            (
+                "typed load",
+                scalar_select_body(0, &mubuf(0x83, 6, 5, 20, true, 0), &[vop1(0x001, 0, vgpr(6))]),
+                typed(TestView::Read([0xBEEF_1234, 0])),
+                0xBEEF_1234,
+            ),
+            (
+                "typed store",
+                scalar_phi_body(0, &mubuf(0x87, 1, 5, 20, true, 0), &readback),
+                typed(TestView::Store),
+                0xDEAD_BEEF,
+            ),
             (
                 "load",
                 heap_program(&mubuf(0x0C, 0, 0, 12, false, 0)),
@@ -2965,12 +2984,13 @@ pub(super) mod gpu {
                 let shader = build_cs(body, true);
                 let slots = [
                     ("a buffer view", *control, *want),
-                    ("a texture", held(2, 0, TestView::FixedTexture), 0),
+                    ("a texture", held(1, 0, TestView::FixedTexture), 0),
                     (
                         "a texture with no resource",
-                        held(3, 0, TestView::NullTexture),
+                        held(1, 0, TestView::NullTexture),
                         0,
                     ),
+                    ("a buffer again", *control, *want),
                 ];
                 for (what, slot, want) in slots {
                     let case = [0xDEAD_BEEF, 0, 0, 32 * slot.slot];
@@ -5489,6 +5509,7 @@ pub(super) mod gpu {
     /// lowered `select`/`phi` and emits only one `SLOT_STRIDES` load per leaf.
     #[test]
     fn composite_slot_word_reuses_single_phi_or_select_across_stride_and_integer_view() {
+        let _null = NullSlot::set(NULL_SLOT);
         let single_d16 = mubuf(0x83, 6, 5, 20, true, 0);
         let double_d16 = [
             mubuf(0x83, 6, 5, 20, true, 0)[0],
@@ -5520,6 +5541,7 @@ pub(super) mod gpu {
                         );
                     },
                     |lowered| {
+                        assert!(lowered.checked_heap_handles > 0, "missing composite null guard");
                         assert_eq!(
                             lowered.slot_word_composites_emitted, 1,
                             "{label} ({count_label}): expected 1 cached composite slot_word select/phi, got {}",
@@ -5574,6 +5596,7 @@ pub(super) mod gpu {
             mesh_stride: 0,
         })
         .expect("lower LanePhi");
+        assert!(lowered.checked_heap_handles > 0, "missing composite null guard");
         assert_eq!(
             lowered.slot_word_composites_emitted, expected_lane_phis,
             "LanePhi: expected {expected_lane_phis} cached composite slot_word phi(s) (1 per composite node across slot_stride + integer_view), got {}",

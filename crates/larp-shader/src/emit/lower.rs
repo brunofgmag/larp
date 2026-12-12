@@ -13018,12 +13018,14 @@ impl<'a> Lower<'a> {
                 let per_lane = self.split_join(src)?;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let (phi, bounded) = self.listed(src, phi, sampler, props);
+                let phi = self.or_null_slot(phi, is_buffer, props)?;
                 Ok(self.heap_handle(self.cur, phi, sampler, per_lane, props, bounded))
             }
             Source::Select { scc, args } => {
                 let per_lane = self.split_join(src)?;
                 let index = self.select_index(*scc, args, sampler)?;
                 let (index, bounded) = self.listed(src, index, sampler, props);
+                let index = self.or_null_slot(index, is_buffer, props)?;
                 Ok(self.heap_handle(self.cur, index, sampler, per_lane, props, bounded))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
@@ -13032,6 +13034,7 @@ impl<'a> Lower<'a> {
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
                 let (index, bounded) = self.listed(src, index, sampler, props);
+                let index = self.or_null_slot(index, is_buffer, props)?;
                 Ok(self.heap_handle(self.cur, index, sampler, true, props, bounded))
             }
         }
